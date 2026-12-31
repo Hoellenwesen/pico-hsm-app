@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { FileSignature, Info, KeyRound, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { FileSignature, Info, KeyRound, Pencil, Plus, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "../components/ui/Badge";
 import { Button } from "../components/ui/Button";
@@ -9,7 +9,8 @@ import { NA } from "../components/ui/NA";
 import { ModalCancel, ModalShell } from "../components/ui/ModalShell";
 import { useLang } from "../lib/i18n/LangContext";
 import { deleteGenRecord, loadGenRecord, patchGenRecord, saveGenRecord } from "../lib/genRecords";
-import { tauriApi, type DeviceError, type KeyEntry } from "../lib/tauri";
+import { keyDomainIncomplete, keyDomainStatus } from "../lib/keyDomains";
+import { tauriApi, type DeviceError, type KeyDomainInfo, type KeyEntry } from "../lib/tauri";
 import type { DeviceState } from "../hooks/useDevice";
 
 function KindBadge({ kind, fid }: { kind: string; fid: string }) {
@@ -181,11 +182,56 @@ function GenerateDialog({
   const [counter, setCounter] = useState(1000);
   const [purpose, setPurpose] = useState("default");
   const [customSel, setCustomSel] = useState<number[]>([]);
+  const [keyDomain, setKeyDomain] = useState(0);
+  const [domainList, setDomainList] = useState<KeyDomainInfo[] | null>(null);
   const { t, terr } = useLang();
+
+  useEffect(() => {
+    let cancelled = false;
+    const reader = device.live.reader;
+    if (!reader) return;
+    tauriApi
+      .listKeyDomains(reader)
+      .then((list) => {
+        if (cancelled) return;
+        setDomainList(list);
+        const available = list.filter((d) => d.state !== "absent");
+        if (available.length > 0) {
+          setKeyDomain((prev) => (available.some((d) => d.domain === prev) ? prev : available[0].domain));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDomainList([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [device.live.reader]);
 
   const slow = kind === "rsa" && bits >= 3072;
   const labelOk = label === "" || (label.length <= 64 && !/[\x00-\x1F\x7F]/.test(label));
   const purposes = kind === "rsa" ? RSA_PURPOSES : EC_PURPOSES;
+  const availableDomains = (domainList ?? []).filter((d) => d.state !== "absent");
+  const domainOptions: KeyDomainInfo[] =
+    availableDomains.length > 0
+      ? availableDomains
+      : [{ domain: 0, state: "loading", total: 0, remaining: 0, kcv_hex: "", has_xkek: false }];
+  const selectedDomain = availableDomains.find((d) => d.domain === keyDomain) ?? null;
+  const domainIncomplete = selectedDomain !== null && keyDomainIncomplete(selectedDomain);
+  const domainLabel = (d: KeyDomainInfo) => {
+    switch (keyDomainStatus(d)) {
+      case "unconfigured":
+        return t("keys.domainUnconfigured", { domain: d.domain });
+      case "no_dkek":
+        return t("keys.domainNoDkek", { domain: d.domain });
+      case "pending":
+        return t("keys.domainPending", { domain: d.domain, remaining: d.remaining, total: d.total });
+      case "complete":
+        return t("keys.domainComplete", { domain: d.domain, total: d.total });
+      default:
+        return t("keys.domainPlain", { domain: d.domain });
+    }
+  };
   const canSubmit =
     device.online && !busy && labelOk && (!slow || confirmedSlow) && (purpose !== "custom" || customSel.length > 0);
 
@@ -205,6 +251,7 @@ function GenerateDialog({
       const res = await device.generateKey(kind, kind === "ec" ? curve : bits, trimmedLabel, {
         counter: useCounter,
         algorithms,
+        keyDomain,
       });
       if (device.device.serial) {
         saveGenRecord(device.device.serial, res.id, {
@@ -214,6 +261,7 @@ function GenerateDialog({
           counter: useCounter,
           algorithms,
           purpose: kind === "aes" || purpose === "default" ? null : purpose,
+          keyDomain,
           spkiHex: res.spki_hex ?? null,
         });
       }
@@ -285,6 +333,23 @@ function GenerateDialog({
             </select>
           </label>
           )}
+          <label className="block space-y-1">
+            <span className="text-xs font-medium text-muted-foreground">{t("keys.domainLabel")}</span>
+            <select
+              value={keyDomain}
+              disabled={busy}
+              onChange={(e) => setKeyDomain(Number(e.currentTarget.value))}
+              className="h-9 w-full rounded-lg border border-border bg-background px-3 text-sm outline-none focus:border-primary"
+            >
+              {domainOptions.map((d) => (
+                <option key={d.domain} value={d.domain}>
+                  {domainLabel(d)}
+                </option>
+              ))}
+            </select>
+            <p className="text-xs text-muted-foreground">{t("keys.domainHelp")}</p>
+            {domainIncomplete && <p className="text-xs text-amber-500">{t("keys.domainWarn")}</p>}
+          </label>
           {kind !== "aes" ? (
             <>
               <div className="space-y-1">
@@ -530,6 +595,7 @@ function DetailsDialog({
   const purposeBadge: string | null = !rec
     ? null
     : (rec.purpose ? (purposeLabel(t, rec.purpose) ?? rec.purpose) : t("keys.purposeAll"));
+  const keyDomainText = rec ? String(rec.keyDomain ?? 0) : null;
 
   // Static PKCS#15 usage word (OpenSC vocabulary) — NOT the configured
   // GAK-0x91 restrictions (those are write-only). Verified against
@@ -588,6 +654,16 @@ function DetailsDialog({
               <span className="text-xs text-red-500">{t("keys.detError")}</span>
             ) : (
               <NA />
+            )}
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-muted-foreground">{t("keys.detDomain")}</span>
+            {keyDomainText != null ? (
+              <span className="font-mono">{t("keys.detDomainValue", { domain: keyDomainText })}</span>
+            ) : (
+              <Badge variant="muted" title={t("keys.detDomainNa")}>
+                N/A
+              </Badge>
             )}
           </div>
           <div className="flex items-center justify-between gap-3">
@@ -737,6 +813,164 @@ function CsrDialog({
   );
 }
 
+function SelfCertDialog({
+  id,
+  serial,
+  device,
+  onClose,
+}: {
+  id: number;
+  serial: string | null;
+  device: DeviceState;
+  onClose: () => void;
+}) {
+  const [cn, setCn] = useState("");
+  const [o, setO] = useState("");
+  const [ou, setOu] = useState("");
+  const [c, setC] = useState("");
+  const [validityDays, setValidityDays] = useState(365);
+  const [codeSigning, setCodeSigning] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [pem, setPem] = useState<string | null>(null);
+  const { t, terr } = useLang();
+  const printable = (s: string) => s.length <= 64 && !/[\x00-\x1F\x7F]/.test(s);
+  const cnOk = cn.trim().length >= 1 && cn.trim().length <= 64 && printable(cn.trim());
+  const oOk = o.trim() === "" || (printable(o.trim()) && o.trim().length >= 1);
+  const ouOk = ou.trim() === "" || (printable(ou.trim()) && ou.trim().length >= 1);
+  const cOk = c.trim() === "" || /^[A-Za-z]{2}$/.test(c.trim());
+  const validityOk = Number.isInteger(validityDays) && validityDays >= 1 && validityDays <= 3650;
+  const canSubmit = device.online && !busy && cnOk && oOk && ouOk && cOk && validityOk;
+  const inputCls =
+    "h-8 w-full rounded-md border border-border bg-background px-2 text-sm outline-none focus:border-primary";
+
+  async function submit() {
+    if (!canSubmit) return;
+    setBusy(true);
+    try {
+      const spkiHex = loadGenRecord(serial, id)?.spkiHex ?? null;
+      const generated = await device.generateSelfSignedCert(
+        id,
+        spkiHex,
+        { cn: cn.trim(), o: o.trim(), ou: ou.trim(), c: c.trim() },
+        validityDays,
+        codeSigning,
+      );
+      setPem(generated);
+      toast.success(t("keys.certGenerated"), { description: `key-${id}.crt.pem` });
+    } catch (e) {
+      const err = e as DeviceError;
+      if (err?.auth_required) {
+        toast.info(t("common.loginRequired"), { description: t("common.loginAgain") });
+      } else {
+        const text = terr(err);
+        toast.error(t("keys.certFailed"), { description: text.hint ? `${text.message}. ${text.hint}` : text.message });
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function downloadPem() {
+    if (!pem) return;
+    const blob = new Blob([pem], { type: "application/x-pem-file" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `key-${id}.crt.pem`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function copyPem() {
+    if (!pem) return;
+    try {
+      await navigator.clipboard.writeText(pem);
+      toast.success(t("keys.certCopied"));
+    } catch {
+      toast.info(t("keys.certCopy"), { description: t("keys.certCopy") });
+    }
+  }
+
+  return (
+    <ModalShell onCancel={onClose} busy={busy}>
+      <CardHeader>
+        <CardTitle>
+          <ShieldCheck size={16} className="text-primary" /> {t("keys.certDialogTitle", { id })}
+        </CardTitle>
+        <CardDescription>{t("keys.certDialogSub")}</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3 text-sm">
+        {pem === null ? (
+          <>
+            <p className="rounded-lg bg-amber-500/10 p-2 text-xs text-amber-500">{t("keys.certWarn")}</p>
+            <label className="block">
+              <span className="mb-1 block text-xs text-muted-foreground">{t("keys.csrCn")}</span>
+              <input value={cn} maxLength={64} onChange={(e) => setCn(e.target.value)} className={inputCls} placeholder="pico.example" />
+              {!cnOk && cn !== "" && <span className="text-xs text-red-500">{t("keys.csrCnBad")}</span>}
+            </label>
+            <label className="block">
+              <span className="mb-1 block text-xs text-muted-foreground">{t("keys.csrO")}</span>
+              <input value={o} maxLength={64} onChange={(e) => setO(e.target.value)} className={inputCls} />
+            </label>
+            <label className="block">
+              <span className="mb-1 block text-xs text-muted-foreground">{t("keys.csrOu")}</span>
+              <input value={ou} maxLength={64} onChange={(e) => setOu(e.target.value)} className={inputCls} />
+            </label>
+            <label className="block">
+              <span className="mb-1 block text-xs text-muted-foreground">{t("keys.csrC")}</span>
+              <input value={c} maxLength={2} onChange={(e) => setC(e.target.value)} className={inputCls} placeholder="DE" />
+              {!cOk && <span className="text-xs text-red-500">{t("keys.csrCBad")}</span>}
+            </label>
+            <label className="block">
+              <span className="mb-1 block text-xs text-muted-foreground">{t("keys.certValidity")}</span>
+              <input
+                type="number"
+                min={1}
+                max={3650}
+                value={validityDays}
+                onChange={(e) => setValidityDays(Number(e.target.value))}
+                className="h-8 w-28 rounded-md border border-border bg-background px-2 text-sm outline-none focus:border-primary"
+              />
+              {!validityOk && <span className="block text-xs text-red-500">{t("keys.certValidityBad")}</span>}
+            </label>
+            <label className="flex cursor-pointer items-center gap-2 text-sm">
+              <input type="checkbox" checked={codeSigning} onChange={(e) => setCodeSigning(e.target.checked)} />
+              {t("keys.certCodeSigning")}
+            </label>
+            <div className="flex gap-2 pt-1">
+              <Button variant="primary" disabled={!canSubmit} onClick={() => void submit()}>
+                {busy ? t("keys.certGenerating") : t("keys.certGenerate")}
+              </Button>
+              <ModalCancel onCancel={onClose} busy={busy} />
+            </div>
+          </>
+        ) : (
+          <>
+            <textarea
+              readOnly
+              value={pem}
+              rows={12}
+              className="w-full rounded-md border border-border bg-background p-2 font-mono text-[11px] outline-none"
+            />
+            <p className="text-xs text-muted-foreground">{t("keys.certImportHint")}</p>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="primary" onClick={downloadPem}>
+                {t("keys.certDownload")}
+              </Button>
+              <Button variant="outline" onClick={() => void copyPem()}>
+                {t("keys.certCopy")}
+              </Button>
+              <Button variant="ghost" onClick={onClose}>
+                {t("common.close")}
+              </Button>
+            </div>
+          </>
+        )}
+      </CardContent>
+    </ModalShell>
+  );
+}
+
 export function Keys({ device }: { device: DeviceState }) {
   const { t, terr } = useLang();
   const [entries, setEntries] = useState<KeyEntry[] | null>(null);
@@ -778,6 +1012,7 @@ export function Keys({ device }: { device: DeviceState }) {
   const [deleteDone, setDeleteDone] = useState<{ id: number; label: string | null; ok: boolean; text: string }[]>([]);
   const [detailsId, setDetailsId] = useState<number | null>(null);
   const [csrId, setCsrId] = useState<number | null>(null);
+  const [certId, setCertId] = useState<number | null>(null);
 
   // Drop selection of groups that vanished (e.g. after delete + reload).
   useEffect(() => {
@@ -1047,6 +1282,15 @@ export function Keys({ device }: { device: DeviceState }) {
                               <FileSignature size={14} />
                             </button>
                           )}
+                          {!g.isDevice && (
+                            <button
+                              title={t("keys.certTitle", { id: g.id })}
+                              onClick={() => setCertId(g.id)}
+                              className="rounded p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                            >
+                              <ShieldCheck size={14} />
+                            </button>
+                          )}
                         </span>
                       </td>
                     </tr>
@@ -1077,6 +1321,9 @@ export function Keys({ device }: { device: DeviceState }) {
         })()}
       {csrId !== null && (
         <CsrDialog id={csrId} serial={device.device.serial} device={device} onClose={() => setCsrId(null)} />
+      )}
+      {certId !== null && (
+        <SelfCertDialog id={certId} serial={device.device.serial} device={device} onClose={() => setCertId(null)} />
       )}
     </div>
   );

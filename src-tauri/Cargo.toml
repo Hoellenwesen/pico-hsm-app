@@ -1,6 +1,6 @@
 [package]
 name = "pico-hsm-app"
-version = "0.1.0"
+version = "0.1.1"
 description = "Pico HSM App - Cross-platform manager for Pico HSM hardware"
 authors = ["Sebastian Weyer"]
 edition = "2021"
@@ -27,6 +27,12 @@ pcsc = "2"
 hex = "0.4"
 tauri-plugin-dialog = "2.8.1"
 sha2 = "0.11.0"
+# OpenSC .pbe DKEK share files: OpenSSL EVP_BytesToKey(MD5) + AES-256-CBC.
+md-5 = "0.11.0"
+aes = "0.9.4"
+cbc = { version = "0.2.1", features = ["alloc"] }
+zeroize = "1.9.2"
+getrandom = "0.3.4"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
@@ -45,3 +51,16 @@ strip = true
 # force the same for dev builds so unplug/reboot surface as clean errors.
 [profile.dev.package.pcsc]
 debug-assertions = false
+
+# OpenSC .pbe shares use 10,000,000 MD5 iterations (3 digest chains for
+# AES-256-CBC key+IV). Keep dev/test decryption usable (seconds, not minutes).
+[profile.dev.package.md-5]
+opt-level = 3
+[profile.test.package.md-5]
+opt-level = 3
+# The OpenSC KDF loop calls the MD5 bindings 30M times; optimize the app crate
+# itself too so dev/test decrypt in ~seconds instead of tens of seconds.
+[profile.dev.package.pico-hsm-app]
+opt-level = 2
+[profile.test.package.pico-hsm-app]
+opt-level = 2

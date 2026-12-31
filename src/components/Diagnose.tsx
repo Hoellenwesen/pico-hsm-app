@@ -1,10 +1,11 @@
 import { useState } from "react";
-import { ChevronDown, Copy, Send, Wrench } from "lucide-react";
+import { ChevronDown, Copy, Download, Send, Wrench } from "lucide-react";
 import { toast } from "sonner";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "./ui/Card";
 import { NA } from "./ui/NA";
 import { tauriApi, type DeviceError, type TransmitResult } from "../lib/tauri";
-import { audit } from "../lib/auditLog";
+import { audit, loadAudit } from "../lib/auditLog";
+import { buildDiagnosticsReport } from "../lib/diagnostics";
 import { useLang } from "../lib/i18n/LangContext";
 import type { DeviceState } from "../hooks/useDevice";
 import type { PinStatus } from "../lib/tauri";
@@ -25,6 +26,74 @@ export function Diagnose({ device }: { device: DeviceState }) {
   const [applet, setApplet] = useState("hsm");
   const [sending, setSending] = useState(false);
   const [trace, setTrace] = useState<{ sent: string; resp: TransmitResult | string }[]>([]);
+  const [reportBusy, setReportBusy] = useState(false);
+
+  async function collectDiagnostics() {
+    let app = null;
+    try {
+      app = await tauriApi.appInfo();
+    } catch {
+      // static info unavailable; report still useful
+    }
+    return buildDiagnosticsReport({
+      app,
+      device: {
+        online: device.online,
+        reader: device.live.reader,
+        atr_hex: device.live.atrHex,
+        protocol: device.live.protocol,
+        product: device.device.product,
+        platform: device.device.platform,
+        version: device.device.version,
+        serial: device.device.serial,
+        connection: device.device.connection,
+        firmware_opts_hex: device.live.version?.opts_hex ?? null,
+        flash_raw_hex: device.live.flash?.raw_hex ?? null,
+        init_state: device.initState,
+        pin_retries: device.live.pin ? { retries: device.live.pin.retries, blocked: device.live.pin.blocked } : null,
+        sopin_retries: device.live.sopin
+          ? { retries: device.live.sopin.retries, blocked: device.live.sopin.blocked }
+          : null,
+        field_errors: { ...device.live.fieldErrors },
+        transport_note: device.transportNote,
+      },
+      audit: loadAudit(),
+    });
+  }
+
+  async function exportDiagnostics() {
+    if (reportBusy) return;
+    setReportBusy(true);
+    try {
+      const report = await collectDiagnostics();
+      const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `picohsm-diagnostics-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast.success(t("diag.diagnosticsExported"), { description: t("diag.diagnosticsExportedHint") });
+    } catch (e) {
+      toast.error(t("diag.diagnosticsFailed"), { description: String(e) });
+    } finally {
+      setReportBusy(false);
+    }
+  }
+
+  async function copyDiagnostics() {
+    if (reportBusy) return;
+    setReportBusy(true);
+    try {
+      const report = await collectDiagnostics();
+      await navigator.clipboard.writeText(JSON.stringify(report, null, 2));
+      toast.success(t("diag.diagnosticsCopied"), { description: t("diag.diagnosticsCopiedHint") });
+    } catch (e) {
+      toast.error(t("diag.diagnosticsFailed"), { description: String(e) });
+    } finally {
+      setReportBusy(false);
+    }
+  }
 
   async function send() {
     if (!device.live.reader || sending || apdu.trim() === "") return;
@@ -74,6 +143,24 @@ export function Diagnose({ device }: { device: DeviceState }) {
       </div>
       {open && (
         <CardContent className="space-y-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            disabled={reportBusy}
+            onClick={() => void exportDiagnostics()}
+            className="flex items-center gap-1 rounded border border-border px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
+            title={t("diag.exportDiagnosticsHint")}
+          >
+            <Download size={13} /> {t("diag.exportDiagnostics")}
+          </button>
+          <button
+            disabled={reportBusy}
+            onClick={() => void copyDiagnostics()}
+            className="flex items-center gap-1 rounded border border-border px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
+          >
+            <Copy size={13} /> {t("diag.copyDiagnostics")}
+          </button>
+          <span className="text-xs text-muted-foreground">{t("diag.diagnosticsNote")}</span>
+        </div>
         <div className="flex flex-wrap gap-x-6 gap-y-1 text-sm">
           <span className="text-muted-foreground">
             Reader:{" "}

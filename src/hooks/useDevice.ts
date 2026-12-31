@@ -434,6 +434,94 @@ export function useDevice() {
     }
   }
 
+  /** List PKCS#15 data objects (no PIN). */
+  async function listDataObjects(): Promise<import("../lib/tauri").DataObjectEntry[]> {
+    if (!live.reader) throw new Error("No device connected.");
+    return tauriApi.listDataObjects(live.reader);
+  }
+
+  /** Import a new PKCS#15 data object (requires session PIN on device). */
+  async function importDataObject(
+    label: string,
+    application: string,
+    isProtected: boolean,
+    dataBytes: number[],
+  ): Promise<import("../lib/tauri").DataObjectEntry> {
+    if (!live.reader) throw new Error("No device connected.");
+    try {
+      const res = await tauriApi.importDataObject(
+        live.reader,
+        label,
+        application,
+        isProtected,
+        dataBytes,
+        sessionPin,
+      );
+      audit("data.import", `${isProtected ? "protected" : "public"}, ${dataBytes.length} bytes`, "ok");
+      return res;
+    } catch (e) {
+      audit("data.import", `${isProtected ? "protected" : "public"}`, "error", (e as DeviceError)?.code);
+      if ((e as DeviceError)?.auth_required) requestPin();
+      throw e;
+    }
+  }
+
+  /** Export/read a data object (protected objects require session PIN). */
+  async function exportDataObject(descriptorFid: string): Promise<import("../lib/tauri").DataObjectExport> {
+    if (!live.reader) throw new Error("No device connected.");
+    try {
+      const res = await tauriApi.exportDataObject(live.reader, descriptorFid, sessionPin);
+      audit("data.export", descriptorFid, "ok");
+      return res;
+    } catch (e) {
+      audit("data.export", descriptorFid, "error", (e as DeviceError)?.code);
+      if ((e as DeviceError)?.auth_required) requestPin();
+      throw e;
+    }
+  }
+
+  /** Delete a data object (descriptor + data file). */
+  async function deleteDataObject(descriptorFid: string, dataFid: string): Promise<string> {
+    if (!live.reader) throw new Error("No device connected.");
+    try {
+      const msg = await tauriApi.deleteDataObject(live.reader, descriptorFid, dataFid, sessionPin);
+      audit("data.delete", descriptorFid, "ok");
+      return msg;
+    } catch (e) {
+      audit("data.delete", descriptorFid, "error", (e as DeviceError)?.code);
+      if ((e as DeviceError)?.auth_required) requestPin();
+      throw e;
+    }
+  }
+
+  /** Generate a self-signed X.509 certificate for a key id (device signs the TBS). */
+  async function generateSelfSignedCert(
+    id: number,
+    spkiHex: string | null,
+    subject: { cn: string; o: string; ou: string; c: string },
+    validityDays: number,
+    codeSigning: boolean,
+  ): Promise<string> {
+    if (!live.reader) throw new Error("No device connected.");
+    try {
+      const pem = await tauriApi.generateSelfSignedCert(
+        live.reader,
+        id,
+        spkiHex,
+        subject,
+        validityDays,
+        codeSigning,
+        sessionPin,
+      );
+      audit("cert.generate-self-signed", `ID ${id}, ${validityDays} day(s)${codeSigning ? ", codeSigning" : ""}`, "ok");
+      return pem;
+    } catch (e) {
+      audit("cert.generate-self-signed", `ID ${id}`, "error", (e as DeviceError)?.code);
+      if ((e as DeviceError)?.auth_required) requestPin();
+      throw e;
+    }
+  }
+
   /** Export a PKCS#10 CSR for a key id with session PIN. Signs on-device. */
   async function exportCsr(
     id: number,
@@ -483,18 +571,19 @@ export function useDevice() {
     kind: "aes" | "rsa" | "ec",
     param: number | string,
     label: string | null,
-    opts?: { counter?: number | null; algorithms?: number[] | null },
+    opts?: { counter?: number | null; algorithms?: number[] | null; keyDomain?: number | null },
   ): Promise<import("../lib/tauri").GenResult> {
     if (!live.reader) throw new Error("No device connected.");
     try {
       const counter = opts?.counter ?? null;
       const algos = opts?.algorithms ?? null;
+      const keyDomain = opts?.keyDomain ?? null;
       const res =
         kind === "aes"
-          ? await tauriApi.genAes(live.reader, param as number, label, sessionPin)
+          ? await tauriApi.genAes(live.reader, param as number, label, sessionPin, keyDomain)
           : kind === "rsa"
-            ? await tauriApi.genRsa(live.reader, param as number, label, sessionPin, counter, algos)
-            : await tauriApi.genEc(live.reader, param as string, label, sessionPin, counter, algos);
+            ? await tauriApi.genRsa(live.reader, param as number, label, sessionPin, counter, algos, keyDomain)
+            : await tauriApi.genEc(live.reader, param as string, label, sessionPin, counter, algos, keyDomain);
       audit("key.generate", `ID ${res.id} (${kind})`, "ok");
       return res;
     } catch (e) {
@@ -524,6 +613,25 @@ export function useDevice() {
     }
   }
 
+  /** Import one DKEK share from an OpenSC .pbe share file (decrypted in the backend; never logged). */
+  async function importDkekShareFile(
+    domain: number,
+    fileBytes: number[],
+    password: string,
+  ): Promise<import("../lib/tauri").DkekStatus> {
+    if (!live.reader) throw new Error("No device connected.");
+    try {
+      const res = await tauriApi.importDkekShareFile(live.reader, domain, fileBytes, password, sessionPin);
+      audit("dkek.import-share", `domain ${domain} (OpenSC .pbe, ${res.total - res.remaining}/${res.total})`, "ok");
+      setProbeNonce((n) => n + 1);
+      return res;
+    } catch (e) {
+      audit("dkek.import-share", `domain ${domain} (OpenSC .pbe)`, "error", (e as DeviceError)?.code);
+      if ((e as DeviceError)?.auth_required) requestPin();
+      throw e;
+    }
+  }
+
   /** Create a DKEK domain with N shares (auth required). */
   async function dkekSetupDomain(domain: number, shares: number): Promise<import("../lib/tauri").DkekStatus> {
     if (!live.reader) throw new Error("No device connected.");
@@ -534,6 +642,36 @@ export function useDevice() {
       return res;
     } catch (e) {
       audit("dkek.setup", `domain ${domain}`, "error", (e as DeviceError)?.code);
+      if ((e as DeviceError)?.auth_required) requestPin();
+      throw e;
+    }
+  }
+
+  /** Clear imported DKEK shares of a configured domain (auth required); keeps configured count. */
+  async function clearDkekDomain(domain: number): Promise<import("../lib/tauri").DkekStatus> {
+    if (!live.reader) throw new Error("No device connected.");
+    try {
+      const res = await tauriApi.dkekClearDomain(live.reader, domain, sessionPin);
+      audit("dkek.clear-shares", `domain ${domain} (${res.total - res.remaining}/${res.total})`, "ok");
+      setProbeNonce((n) => n + 1);
+      return res;
+    } catch (e) {
+      audit("dkek.clear-shares", `domain ${domain}`, "error", (e as DeviceError)?.code);
+      if ((e as DeviceError)?.auth_required) requestPin();
+      throw e;
+    }
+  }
+
+  /** Delete a key-domain slot (firmware refuses if keys still reference it; auth required). */
+  async function deleteDkekDomain(domain: number): Promise<string> {
+    if (!live.reader) throw new Error("No device connected.");
+    try {
+      const msg = await tauriApi.dkekDeleteDomain(live.reader, domain, sessionPin);
+      audit("dkek.delete", `domain ${domain}`, "ok");
+      setProbeNonce((n) => n + 1);
+      return msg;
+    } catch (e) {
+      audit("dkek.delete", `domain ${domain}`, "error", (e as DeviceError)?.code);
       if ((e as DeviceError)?.auth_required) requestPin();
       throw e;
     }
@@ -592,10 +730,11 @@ export function useDevice() {
     retries: number,
     dkekSlots: number | null,
     dkekRandom: boolean,
+    keyDomains: number | null = null,
   ): Promise<string> {
     if (!live.reader) throw new Error("No device connected.");
     try {
-      const msg = await tauriApi.initDevice(live.reader, userPin, soPin, retries, dkekSlots, dkekRandom);
+      const msg = await tauriApi.initDevice(live.reader, userPin, soPin, retries, dkekSlots, dkekRandom, keyDomains);
       audit("device.init", "device initialized (keys erased)", "ok");
       setSessionPin(userPin);
       setPinRequired(false);
@@ -648,6 +787,11 @@ export function useDevice() {
     deleteKey,
     deleteCert,
     exportCert,
+    generateSelfSignedCert,
+    listDataObjects,
+    importDataObject,
+    exportDataObject,
+    deleteDataObject,
     exportCsr,
     importCert,
     downloadCert,
@@ -657,7 +801,10 @@ export function useDevice() {
     initializeDevice,
     dkekStatus,
     dkekImportShare,
+    importDkekShareFile,
     dkekSetupDomain,
+    clearDkekDomain,
+    deleteDkekDomain,
     wrapKey,
     unwrapKey,
     unlocked: sessionPin !== null,

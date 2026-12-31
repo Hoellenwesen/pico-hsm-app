@@ -8,7 +8,7 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { InfoRow } from "../components/InfoRow";
 import { NA } from "../components/ui/NA";
 import { tauriApi, type DeviceError, type DkekStatus, type KeyEntry } from "../lib/tauri";
-import { isBundle, normalizeShare, type BackupBundle, type BundleKey } from "../lib/backup";
+import { isBundle, looksLikePbeHex, normalizeShare, type BackupBundle, type BundleKey } from "../lib/backup";
 import { loadGenRecord } from "../lib/genRecords";
 import { useLang } from "../lib/i18n/LangContext";
 import type { DeviceState } from "../hooks/useDevice";
@@ -26,10 +26,17 @@ export function Backup({ device }: { device: DeviceState }) {
   const [error, setError] = useState<string | null>(null);
   const [notConfigured, setNotConfigured] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [domainBusy, setDomainBusy] = useState(false);
   const [genCount, setGenCount] = useState(3);
   const [freshShares, setFreshShares] = useState<string[] | null>(null);
   const [paste, setPaste] = useState("");
   const [importing, setImporting] = useState(false);
+  const [pbeBytes, setPbeBytes] = useState<number[] | null>(null);
+  const [pbePassword, setPbePassword] = useState("");
+  const [pbeBusy, setPbeBusy] = useState(false);
+  const pbeInputRef = useRef<HTMLInputElement | null>(null);
   const [setupCount, setSetupCount] = useState(3);
   const [settingUp, setSettingUp] = useState(false);
   const reader = device.live.reader;
@@ -103,7 +110,11 @@ export function Backup({ device }: { device: DeviceState }) {
   async function runImport() {
     const hex = normalizeShare(paste);
     if (!hex) {
-      toast.error(t("bk.invalidShare"), { description: t("bk.invalidShareHint") });
+      if (looksLikePbeHex(paste)) {
+        toast.error(t("bk.pbePastedTitle"), { description: t("bk.pbePastedHint") });
+      } else {
+        toast.error(t("bk.invalidShare"), { description: t("bk.invalidShareHint") });
+      }
       return;
     }
     setImporting(true);
@@ -126,6 +137,92 @@ export function Backup({ device }: { device: DeviceState }) {
       }
     } finally {
       setImporting(false);
+    }
+  }
+
+  async function onPbeFile(file: File | undefined) {
+    if (!file) return;
+    if (file.size > 4096) {
+      toast.error(t("bk.pbeInvalidFile"), { description: t("bk.pbeInvalidFileHint") });
+      return;
+    }
+    try {
+      const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+      setPbeBytes(bytes);
+      setPbePassword("");
+    } catch {
+      toast.error(t("bk.pbeInvalidFile"), { description: t("bk.pbeInvalidFileHint") });
+    }
+  }
+
+  async function runPbeImport() {
+    if (!pbeBytes || !pbePassword || pbeBusy) return;
+    setPbeBusy(true);
+    try {
+      const res = await device.importDkekShareFile(domain, pbeBytes, pbePassword);
+      setStatus(res);
+      setError(null);
+      setNotConfigured(false);
+      setPbeBytes(null);
+      if (pbeInputRef.current) pbeInputRef.current.value = "";
+      if (res.remaining === 0) {
+        toast.success(t("bk.dkekComplete"), { description: t("bk.dkekCompleteHint", { kcv: res.kcv_hex }) });
+      } else {
+        toast.success(t("bk.pbeImported"), { description: t("bk.shareImportedHint", { remaining: res.remaining, total: res.total }) });
+      }
+    } catch (e) {
+      const err = e as DeviceError;
+      if (err?.auth_required) {
+        toast.info(t("common.loginRequired"), { description: t("common.loginAgain") });
+      } else {
+        const text = terr(err);
+        toast.error(t("bk.pbeImportFailed"), { description: text.hint ? `${text.message}. ${text.hint}` : text.message });
+      }
+    } finally {
+      setPbeBusy(false);
+      setPbePassword("");
+    }
+  }
+
+  async function runClearShares() {
+    setConfirmClear(false);
+    setDomainBusy(true);
+    try {
+      const res = await device.clearDkekDomain(domain);
+      setStatus(res);
+      setError(null);
+      setNotConfigured(false);
+      toast.success(t("bk.sharesCleared"), { description: t("bk.sharesClearedHint", { domain, total: res.total }) });
+    } catch (e) {
+      const err = e as DeviceError;
+      if (err?.auth_required) {
+        toast.info(t("common.loginRequired"), { description: t("common.loginAgain") });
+      } else {
+        const text = terr(err);
+        toast.error(t("bk.clearFailed"), { description: text.hint ? `${text.message}. ${text.hint}` : text.message });
+      }
+    } finally {
+      setDomainBusy(false);
+    }
+  }
+
+  async function runDeleteDomain() {
+    setConfirmDelete(false);
+    setDomainBusy(true);
+    try {
+      const msg = await device.deleteDkekDomain(domain);
+      toast.success(t("bk.domainDeleted"), { description: msg });
+      await load();
+    } catch (e) {
+      const err = e as DeviceError;
+      if (err?.auth_required) {
+        toast.info(t("common.loginRequired"), { description: t("common.loginAgain") });
+      } else {
+        const text = terr(err);
+        toast.error(t("bk.deleteDomainFailed"), { description: text.hint ? `${text.message}. ${text.hint}` : text.message });
+      }
+    } finally {
+      setDomainBusy(false);
     }
   }
 
@@ -222,10 +319,53 @@ export function Backup({ device }: { device: DeviceState }) {
               {status.has_xkek && (
                 <p className="pt-1 text-xs text-muted-foreground">{t("bk.xkek")}</p>
               )}
+              <div className="flex flex-wrap gap-2 pt-3">
+                <Button
+                  variant="outline"
+                  disabled={!device.online || busy || domainBusy}
+                  onClick={() => setConfirmClear(true)}
+                >
+                  {t("bk.clearSharesBtn")}
+                </Button>
+                <Button
+                  variant="ghost"
+                  disabled={!device.online || busy || domainBusy}
+                  onClick={() => setConfirmDelete(true)}
+                >
+                  {t("bk.deleteDomainBtn")}
+                </Button>
+              </div>
             </>
           )}
         </CardContent>
       </Card>
+
+      {confirmClear && (
+        <ConfirmDialog
+          title={t("bk.clearSharesTitle", { domain })}
+          description={t("bk.clearSharesDesc", { domain })}
+          confirmLabel={t("bk.clearSharesConfirm")}
+          danger
+          busy={domainBusy}
+          onConfirm={() => void runClearShares()}
+          onCancel={() => {
+            if (!domainBusy) setConfirmClear(false);
+          }}
+        />
+      )}
+      {confirmDelete && (
+        <ConfirmDialog
+          title={t("bk.deleteDomainTitle", { domain })}
+          description={t("bk.deleteDomainDesc", { domain })}
+          confirmLabel={t("bk.deleteDomainConfirm")}
+          danger
+          busy={domainBusy}
+          onConfirm={() => void runDeleteDomain()}
+          onCancel={() => {
+            if (!domainBusy) setConfirmDelete(false);
+          }}
+        />
+      )}
 
       <div className="grid gap-5 xl:grid-cols-2">
         <Card>
@@ -305,6 +445,55 @@ export function Backup({ device }: { device: DeviceState }) {
         </Card>
       </div>
 
+      <Card>
+        <CardHeader>
+          <CardTitle>
+            <Upload size={16} className="text-primary" /> {t("bk.pbeTitle")}
+          </CardTitle>
+          <CardDescription>{t("bk.pbeSub")}</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <input
+            ref={pbeInputRef}
+            type="file"
+            accept=".pbe,.pbe.txt,.txt,application/octet-stream"
+            className="hidden"
+            onChange={(e) => void onPbeFile(e.target.files?.[0])}
+          />
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="outline"
+              disabled={!device.online || pbeBusy}
+              onClick={() => {
+                if (pbeInputRef.current) pbeInputRef.current.value = "";
+                pbeInputRef.current?.click();
+              }}
+            >
+              <Upload size={15} /> {t("bk.pbeChoose")}
+            </Button>
+            <span className="text-xs text-muted-foreground">
+              {pbeBytes ? t("bk.pbeSelected", { n: pbeBytes.length }) : t("bk.pbeNoFile")}
+            </span>
+          </div>
+          <input
+            type="password"
+            autoComplete="off"
+            value={pbePassword}
+            disabled={!pbeBytes || pbeBusy}
+            onChange={(e) => setPbePassword(e.currentTarget.value)}
+            placeholder={t("bk.pbePasswordPh")}
+            className="h-9 w-full rounded-lg border border-border bg-background px-3 text-sm outline-none focus:border-primary"
+          />
+          <Button
+            variant="primary"
+            disabled={!device.online || pbeBusy || !pbeBytes || pbePassword.length === 0}
+            onClick={() => void runPbeImport()}
+          >
+            {pbeBusy ? t("bk.pbeImporting") : t("bk.pbeImportBtn")}
+          </Button>
+        </CardContent>
+      </Card>
+
       <WrapCard device={device} domain={domain} kcv={status?.total ? status.kcv_hex : null} />
       <RestoreCard device={device} />
     </div>
@@ -356,6 +545,7 @@ function WrapCard({ device, domain, kcv }: { device: DeviceState; domain: number
           kind: rec?.kind ?? "unknown",
           detail: rec?.detail ?? "",
           blobHex,
+          keyDomain: rec?.keyDomain ?? null,
         });
         out.push({ id: k.id, ok: true, text: t("bk.wrappedBytes", { n: blobHex.length / 2 }) });
       } catch (e) {

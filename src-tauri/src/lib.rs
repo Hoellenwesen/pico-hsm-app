@@ -1,12 +1,16 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 mod device;
+mod dkek_share;
 mod firmware;
+#[cfg(test)]
+mod hw_tests;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            device::get_app_info,
             device::list_readers,
             device::card_status,
             device::transmit_hsm,
@@ -17,8 +21,12 @@ pub fn run() {
             device::unblock_pin,
             device::init_device,
             device::dkek_status,
+            device::list_key_domains,
             device::dkek_import_share,
+            device::import_dkek_share_file,
             device::dkek_setup_domain,
+            device::dkek_clear_domain,
+            device::dkek_delete_domain,
             device::wrap_key,
             device::unwrap_key,
             device::get_version,
@@ -35,6 +43,7 @@ pub fn run() {
             device::import_cert,
             device::export_cert,
             device::export_csr,
+            device::generate_self_signed_cert,
             device::export_pubkey,
             device::key_details,
             device::set_label,
@@ -43,6 +52,10 @@ pub fn run() {
             device::gen_ec,
             device::delete_key,
             device::set_dynops,
+            device::list_data_objects,
+            device::import_data_object,
+            device::export_data_object,
+            device::delete_data_object,
             firmware::parse_uf2_file,
             firmware::verify_uf2_hash,
             firmware::find_bootsel_drive,

@@ -11,17 +11,26 @@ HSM-only scope (no FIDO/OpenPGP). Windows-first, Linux-capable.
 - **Dashboard** — live device identity, memory, security options, PIN retries,
   session lock/unlock; offline gating with auto-return.
 - **Keys** — on-device AES/RSA/EC generation (labels, usage counters, purpose
-  restrictions), details, rename, single + bulk delete, CSR export.
+  restrictions, key-domain selection), details (incl. recorded key domain),
+  rename, single + bulk delete, CSR export, self-signed X.509 v3 certificate
+  generation (signed on-device; not Windows-trusted automatically).
 - **Certificates** — per-key CVC/X.509 list with honest `Stored`/`None stored`
   states, X.509 import (validated, key-matched, read-back verified), PEM
   export/download, standalone CA delete.
+- **Data objects** — PKCS#15 data objects (CKO_DATA): import, export/download,
+  delete; public (`0xCFxx`) or PIN-protected (`0xCDxx`) with `C9xx` DCOD
+  descriptors.
 - **CSR export** — PKCS#10 signed on-device (RSA/ECDSA), generation-record
   SPKI fallback, DN dialog.
-- **Initialization** — User-PIN/SO-PIN setup, retry limit, DKEK options,
-  wipe-aware confirm; init-state detection (`NotInitialized` probe).
-- **Backup & Restore** — DKEK domains (XOR N-of-N shares, KCV proof,
-  generate-once UI), key wrap/unwrap, versioned JSON bundles, safe restore
-  (occupied IDs skipped, never overwritten).
+- **Initialization** — User-PIN/SO-PIN setup, retry limit, DKEK options
+  (single-domain shares, random, or up to 16 key-domain slots), wipe-aware
+  confirm; init-state detection (`NotInitialized` probe).
+- **Backup & Restore** — DKEK key domains (XOR N-of-N shares, KCV proof,
+  generate-once UI, OpenSC `.pbe` share-file import, per-domain clear/delete),
+  key wrap/unwrap, versioned JSON bundles, safe restore (occupied IDs skipped,
+  never overwritten).
+- **Diagnostics** — secret-free diagnostics JSON export/copy (app/device
+  snapshot + audit journal; no PINs or raw APDU payloads).
 - **Firmware** — BOOTSEL UF2 flashing with validation, family/MCU guards,
   optional SHA-256 (sidecar/paste), progress + flash log, tolerant reboot.
 - **Logs** — app-side audit journal (mutations only, never secrets),
@@ -56,6 +65,15 @@ powershell -ExecutionPolicy Bypass -File tools\package-windows.ps1
 
 See `tools/README-Windows.txt` (requirements, SmartScreen, troubleshooting)
 and `docs/acceptance.md` (test protocol, remaining work).
+
+## Diagnostics / error reports
+
+The app keeps its audit journal in WebView `localStorage` (`picohsm.auditlog.v1`;
+mutations only, never secrets) and exports it from the **Logs** tab. For bug
+reports, open **Device Config → Details / Diagnose** and use **Export
+diagnostics** or **Copy diagnostics**: a secret-free JSON snapshot (app/device
+info, field errors, sanitized audit journal; no PINs, raw APDU payloads or key
+material) is written to your normal Downloads folder or clipboard.
 
 ## Security notes
 

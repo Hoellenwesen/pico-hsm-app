@@ -3,6 +3,7 @@ import { Toaster } from "sonner";
 import { Sidebar, type TabId } from "./components/layout/Sidebar";
 import { PinDialog } from "./components/PinDialog";
 import { Certificates } from "./pages/Certificates";
+import { DataObjects } from "./pages/DataObjects";
 import { Dashboard } from "./pages/Dashboard";
 import { DeviceConfig } from "./pages/DeviceConfig";
 import { Backup } from "./pages/Backup";
@@ -43,6 +44,7 @@ function Shell() {
           {tab === "dashboard" && <Dashboard device={device} onSetup={() => setTab("device")} />}
           {tab === "keys" && <Keys device={device} />}
           {tab === "certs" && <Certificates device={device} />}
+          {tab === "data" && <DataObjects device={device} />}
           {tab === "backup" && <Backup device={device} />}
           {tab === "device" && <DeviceConfig device={device} />}
           {tab === "firmware" && <Firmware device={device} />}

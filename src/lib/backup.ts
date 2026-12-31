@@ -9,6 +9,8 @@ export interface BundleKey {
   kind: string;
   detail: string;
   blobHex: string;
+  /** Key domain recorded at generation (informational; restore auto-matches DKEK). */
+  keyDomain?: number | null;
 }
 
 export interface BackupBundle {
@@ -53,4 +55,14 @@ export function isBundle(v: unknown): v is BackupBundle {
 export function normalizeShare(input: string): string | null {
   const hex = input.replace(/\s+/g, "").toUpperCase();
   return /^[0-9A-F]{64}$/.test(hex) ? hex : null;
+}
+
+/**
+ * True when pasted text is the hex dump of an encrypted OpenSC `.pbe` share
+ * file (64 bytes = 128 hex chars, starting with ASCII "Salted__").
+ * Such files need the password and the .pbe import path, not raw-hex import.
+ */
+export function looksLikePbeHex(input: string): boolean {
+  const hex = input.replace(/\s+/g, "").toLowerCase();
+  return /^[0-9a-f]{128}$/.test(hex) && hex.startsWith("53616c7465645f5f");
 }

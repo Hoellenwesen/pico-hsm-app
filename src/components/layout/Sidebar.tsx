@@ -4,6 +4,7 @@ import {
   Award,
   CircuitBoard,
   Cpu,
+  Database,
   HardDriveDownload,
   KeyRound,
   LayoutDashboard,
@@ -24,7 +25,7 @@ import type { DeviceState } from "../../hooks/useDevice";
 import { Switch } from "../ui/Switch";
 import { Badge } from "../ui/Badge";
 
-export type TabId = "dashboard" | "keys" | "certs" | "backup" | "device" | "firmware" | "logs";
+export type TabId = "dashboard" | "keys" | "certs" | "data" | "backup" | "device" | "firmware" | "logs";
 
 /** Device clock, advanced locally each second. Owns its ticker so the rest
  * of the app does NOT re-render every second (used to live in useDevice). */
@@ -48,6 +49,7 @@ export const tabs: { id: TabId; icon: typeof LayoutDashboard }[] = [
   { id: "dashboard", icon: LayoutDashboard },
   { id: "keys", icon: KeyRound },
   { id: "certs", icon: Award },
+  { id: "data", icon: Database },
   { id: "backup", icon: Archive },
   { id: "device", icon: Cpu },
   { id: "firmware", icon: HardDriveDownload },
@@ -121,7 +123,7 @@ export function Sidebar({
         <div className="min-w-0">
           <p className="truncate text-sm font-bold leading-tight">Pico HSM App</p>
           <p className="flex items-center gap-1 text-xs text-muted-foreground">
-            <CircuitBoard size={12} /> HSM Manager · v0.1.0
+            <CircuitBoard size={12} /> HSM Manager · v0.1.1
           </p>
         </div>
       </div>

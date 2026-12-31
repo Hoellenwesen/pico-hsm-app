@@ -7,6 +7,13 @@ export interface DeviceError {
   auth_required?: boolean;
 }
 
+export interface AppInfo {
+  version: string;
+  os: string;
+  arch: string;
+  family: string;
+}
+
 export interface CardStatus {
   reader: string;
   atr_hex: string;
@@ -147,6 +154,34 @@ export interface DkekStatus {
   has_xkek: boolean;
 }
 
+export interface KeyDomainInfo {
+  domain: number;
+  /** "configured" | "unconfigured" (slot reserved) | "absent" (no slot). */
+  state: string;
+  total: number;
+  remaining: number;
+  kcv_hex: string;
+  has_xkek: boolean;
+}
+
+export interface DataObjectEntry {
+  descriptor_fid: string;
+  data_fid: string;
+  label: string;
+  application: string;
+  protected: boolean;
+  size: number | null;
+}
+
+export interface DataObjectExport {
+  descriptor_fid: string;
+  data_fid: string;
+  label: string;
+  application: string;
+  protected: boolean;
+  data_hex: string;
+}
+
 export interface Uf2Info {
   path: string;
   bytes: number;
@@ -198,6 +233,7 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 }
 
 export const tauriApi = {
+  appInfo: () => call<AppInfo>("get_app_info"),
   listReaders: () => call<string[]>("list_readers"),
   cardStatus: (reader: string) => call<CardStatus>("card_status", { reader }),
   rtcTime: (reader: string) => call<RtcTime>("get_rtc_time", { reader }),
@@ -209,10 +245,29 @@ export const tauriApi = {
     call<string>("unblock_pin", { reader, sopin, newPin }),
   dkekStatus: (reader: string, domain: number) =>
     call<DkekStatus>("dkek_status", { reader, domain }),
+  listKeyDomains: (reader: string) => call<KeyDomainInfo[]>("list_key_domains", { reader }),
   dkekImportShare: (reader: string, domain: number, shareHex: string, pin?: string | null) =>
     call<DkekStatus>("dkek_import_share", { reader, domain, shareHex, pin: pin ?? null }),
+  importDkekShareFile: (
+    reader: string,
+    domain: number,
+    fileBytes: number[],
+    password: string,
+    pin?: string | null,
+  ) =>
+    call<DkekStatus>("import_dkek_share_file", {
+      reader,
+      domain,
+      fileBytes,
+      password,
+      pin: pin ?? null,
+    }),
   dkekSetupDomain: (reader: string, domain: number, shares: number, pin?: string | null) =>
     call<DkekStatus>("dkek_setup_domain", { reader, domain, shares, pin: pin ?? null }),
+  dkekClearDomain: (reader: string, domain: number, pin?: string | null) =>
+    call<DkekStatus>("dkek_clear_domain", { reader, domain, pin: pin ?? null }),
+  dkekDeleteDomain: (reader: string, domain: number, pin?: string | null) =>
+    call<string>("dkek_delete_domain", { reader, domain, pin: pin ?? null }),
   wrapKey: (reader: string, id: number, pin?: string | null) =>
     call<string>("wrap_key", { reader, id, pin: pin ?? null }),
   unwrapKey: (reader: string, id: number, blobHex: string, pin?: string | null) =>
@@ -224,8 +279,9 @@ export const tauriApi = {
     retries: number,
     dkekSlots: number | null,
     dkekRandom: boolean,
+    keyDomains: number | null,
   ) =>
-    call<string>("init_device", { reader, userPin, soPin, retries, dkekSlots, dkekRandom }),
+    call<string>("init_device", { reader, userPin, soPin, retries, dkekSlots, dkekRandom, keyDomains }),
   version: (reader: string) => call<FirmwareVersion>("get_version", { reader }),
   pinRetries: (reader: string) => call<PinStatus>("get_pin_retries", { reader }),
   sopinRetries: (reader: string) => call<PinStatus>("get_sopin_retries", { reader }),
@@ -240,6 +296,36 @@ export const tauriApi = {
   setDynops: (reader: string, pressConfirm: boolean, keyCounter: boolean, pin?: string | null) =>
     call<string>("set_dynops", { reader, pressConfirm, keyCounter, pin: pin ?? null }),
   keys: (reader: string) => call<KeyEntry[]>("list_keys", { reader }),
+  listDataObjects: (reader: string) => call<DataObjectEntry[]>("list_data_objects", { reader }),
+  importDataObject: (
+    reader: string,
+    label: string,
+    application: string,
+    isProtected: boolean,
+    dataBytes: number[],
+    pin?: string | null,
+  ) =>
+    call<DataObjectEntry>("import_data_object", {
+      reader,
+      label,
+      application,
+      protected: isProtected,
+      dataBytes,
+      pin: pin ?? null,
+    }),
+  exportDataObject: (reader: string, descriptorFid: string, pin?: string | null) =>
+    call<DataObjectExport>("export_data_object", {
+      reader,
+      descriptorFidHex: descriptorFid,
+      pin: pin ?? null,
+    }),
+  deleteDataObject: (reader: string, descriptorFid: string, dataFid: string, pin?: string | null) =>
+    call<string>("delete_data_object", {
+      reader,
+      descriptorFidHex: descriptorFid,
+      dataFidHex: dataFid,
+      pin: pin ?? null,
+    }),
   keyDetails: (reader: string, id: number) => call<KeyDetails>("key_details", { reader, id }),
   certs: (reader: string) => call<CertEntry[]>("list_certs", { reader }),
   deleteCert: (reader: string, fid: string, pin?: string | null) =>
@@ -252,8 +338,14 @@ export const tauriApi = {
     call<string>("export_pubkey", { reader, fidHex: fid, pin: pin ?? null }),
   setLabel: (reader: string, fid: string, label: string, pin?: string | null) =>
     call<string>("set_label", { reader, fidHex: fid, label, pin: pin ?? null }),
-  genAes: (reader: string, bits: number, label?: string | null, pin?: string | null) =>
-    call<GenResult>("gen_aes", { reader, bits, label: label ?? null, pin: pin ?? null }),
+  genAes: (reader: string, bits: number, label?: string | null, pin?: string | null, keyDomain?: number | null) =>
+    call<GenResult>("gen_aes", {
+      reader,
+      bits,
+      label: label ?? null,
+      pin: pin ?? null,
+      keyDomain: keyDomain ?? null,
+    }),
   genRsa: (
     reader: string,
     bits: number,
@@ -261,6 +353,7 @@ export const tauriApi = {
     pin?: string | null,
     useCounter?: number | null,
     algorithms?: number[] | null,
+    keyDomain?: number | null,
   ) =>
     call<GenResult>("gen_rsa", {
       reader,
@@ -269,6 +362,7 @@ export const tauriApi = {
       pin: pin ?? null,
       useCounter: useCounter ?? null,
       algorithms: algorithms ?? null,
+      keyDomain: keyDomain ?? null,
     }),
   genEc: (
     reader: string,
@@ -277,6 +371,7 @@ export const tauriApi = {
     pin?: string | null,
     useCounter?: number | null,
     algorithms?: number[] | null,
+    keyDomain?: number | null,
   ) =>
     call<GenResult>("gen_ec", {
       reader,
@@ -285,9 +380,31 @@ export const tauriApi = {
       pin: pin ?? null,
       useCounter: useCounter ?? null,
       algorithms: algorithms ?? null,
+      keyDomain: keyDomain ?? null,
     }),
   deleteKey: (reader: string, id: number, pin?: string | null) =>
     call<DeleteResult>("delete_key", { reader, id, pin: pin ?? null }),
+  generateSelfSignedCert: (
+    reader: string,
+    id: number,
+    spkiHex: string | null,
+    subject: { cn: string; o: string; ou: string; c: string },
+    validityDays: number,
+    codeSigning: boolean,
+    pin?: string | null,
+  ) =>
+    call<string>("generate_self_signed_cert", {
+      reader,
+      id,
+      spkiHex: spkiHex ?? null,
+      cn: subject.cn,
+      o: subject.o,
+      ou: subject.ou,
+      c: subject.c,
+      validityDays,
+      codeSigning,
+      pin: pin ?? null,
+    }),
   exportCsr: (
     reader: string,
     id: number,

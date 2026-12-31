@@ -51,6 +51,25 @@ fn lock_pcsc() -> std::sync::MutexGuard<'static, ()> {
     PCSC_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[derive(Debug, Serialize, Clone)]
+pub struct AppInfo {
+    pub version: String,
+    pub os: String,
+    pub arch: String,
+    pub family: String,
+}
+
+/// Static app/build info for diagnostics reports (no device access, no secrets).
+#[tauri::command]
+pub fn get_app_info() -> AppInfo {
+    AppInfo {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        family: std::env::consts::FAMILY.to_string(),
+    }
+}
+
 const HSM_SELECT_APDU: &[u8] = &[
     0x00, 0xA4, 0x04, 0x04, 0x0B, 0xE8, 0x2B, 0x06, 0x01, 0x04, 0x01, 0x81, 0xC3, 0x1F, 0x02, 0x01,
     0x00,
@@ -666,7 +685,11 @@ pub fn unblock_pin(reader: String, sopin: String, new_pin: String) -> Result<Str
 pub enum DkekSetup {
     None,
     Random,
+    /// Single default domain (domain 0) with N DKEK shares (INITIALIZE tag 0x92).
     Slots(u8),
+    /// Reserve N empty key-domain slots (INITIALIZE tag 0x97): slots 0..N-1 start
+    /// unconfigured (0xFF/0xFF) and are created individually via `dkek_setup_domain`.
+    KeyDomains(u8),
 }
 
 /// Build the INITIALIZE payload TLV: 0x81 user PIN, 0x82 SO-PIN (8 bytes from
@@ -706,6 +729,15 @@ fn build_init_tlv(user_pin: &str, so_pin: &str, retries: u8, dkek: DkekSetup) ->
             ));
         }
     }
+    if let DkekSetup::KeyDomains(n) = dkek {
+        if n < 1 || n > 16 {
+            return Err(DeviceError::new(
+                "BadDkek",
+                "Key-domain slot count must be 1-16".to_string(),
+                "This firmware supports at most 16 key domains (0-15).",
+            ));
+        }
+    }
     let mut tlv = vec![0x81, user_pin.len() as u8];
     tlv.extend_from_slice(user_pin.as_bytes());
     tlv.push(0x82);
@@ -716,6 +748,7 @@ fn build_init_tlv(user_pin: &str, so_pin: &str, retries: u8, dkek: DkekSetup) ->
         DkekSetup::None => {}
         DkekSetup::Random => tlv.extend_from_slice(&[0x92, 0x01, 0x00]),
         DkekSetup::Slots(n) => tlv.extend_from_slice(&[0x92, 0x01, n]),
+        DkekSetup::KeyDomains(n) => tlv.extend_from_slice(&[0x97, 0x01, n]),
     }
     Ok(tlv)
 }
@@ -734,11 +767,20 @@ pub fn init_device(
     retries: u8,
     dkek_slots: Option<u8>,
     dkek_random: bool,
+    key_domains: Option<u8>,
 ) -> Result<String, DeviceError> {
-    let dkek = match (dkek_slots, dkek_random) {
-        (Some(n), _) => DkekSetup::Slots(n),
-        (None, true) => DkekSetup::Random,
-        (None, false) => DkekSetup::None,
+    let dkek = match (key_domains, dkek_slots, dkek_random) {
+        (Some(_), Some(_), _) | (Some(_), None, true) => {
+            return Err(DeviceError::new(
+                "BadDkek",
+                "Choose either DKEK shares or key-domain slots, not both".to_string(),
+                "With key-domain slots, create and complete each domain in the Backup tab afterwards.",
+            ))
+        }
+        (Some(n), None, false) => DkekSetup::KeyDomains(n),
+        (None, Some(n), _) => DkekSetup::Slots(n),
+        (None, None, true) => DkekSetup::Random,
+        (None, None, false) => DkekSetup::None,
     };
     let tlv = build_init_tlv(&user_pin, &so_pin, retries, dkek)?;
     with_card(&reader, |card| {
@@ -893,7 +935,7 @@ fn map_key_domain_sw(rsp: &TransmitResult, what: &str) -> Result<(), DeviceError
         return Err(DeviceError::new(
             "NoDkekDomain",
             format!("{what}: no key domain here (SW=6A88)"),
-            "Set up a DKEK domain at initialization first.",
+            "Create this domain slot with a share count first.",
         ));
     }
     Err(DeviceError::new(
@@ -916,7 +958,14 @@ pub fn dkek_status(reader: String, domain: u8) -> Result<DkekStatus, DeviceError
     with_card(&reader, |card| {
         select_hsm(card)?;
         let rsp = transmit_on_card(card, &[0x00, 0x52, 0x00, domain, 0x00])?;
-        if rsp.sw_hex == "6B00" || rsp.sw_hex == "6A86" {
+        if rsp.sw_hex == "6A86" {
+            return Err(DeviceError::new(
+                "NoDkekSlot",
+                format!("Key-domain slot {domain} was not reserved at initialization (SW=6A86)"),
+                "Initialize the device with enough key-domain slots (1-16) to use this domain.",
+            ));
+        }
+        if rsp.sw_hex == "6B00" {
             return Err(DeviceError::new(
                 "NoDkekDomain",
                 format!("No DKEK domain {domain} configured (SW={})", rsp.sw_hex),
@@ -924,6 +973,123 @@ pub fn dkek_status(reader: String, domain: u8) -> Result<DkekStatus, DeviceError
             ));
         }
         map_key_domain_sw(&rsp, "DKEK status")?;
+        parse_dkek_status(domain, &rsp.data_hex)
+    })
+}
+
+/// One key-domain slot for UI selection / diagnostics.
+#[derive(Debug, Serialize, Clone)]
+pub struct KeyDomainInfo {
+    pub domain: u8,
+    /// "configured" (slot has a domain state), "unconfigured" (slot reserved,
+    /// 0xFF/0xFF, not yet created), or "absent" (slot not reserved; SW=6A86).
+    pub state: String,
+    pub total: u8,
+    pub remaining: u8,
+    pub kcv_hex: String,
+    pub has_xkek: bool,
+}
+
+/// Enumerate key-domain slots 0-15 in ONE card connection (read-only).
+/// Lets the UI offer only slots that exist on the device and show their state.
+#[tauri::command]
+pub fn list_key_domains(reader: String) -> Result<Vec<KeyDomainInfo>, DeviceError> {
+    with_card(&reader, |card| {
+        select_hsm(card)?;
+        let mut out = Vec::with_capacity(16);
+        for domain in 0u8..16 {
+            let rsp = transmit_on_card(card, &[0x00, 0x52, 0x00, domain, 0x00])?;
+            match rsp.sw_hex.as_str() {
+                "9000" => {
+                    let st = parse_dkek_status(domain, &rsp.data_hex)?;
+                    out.push(KeyDomainInfo {
+                        domain,
+                        state: "configured".to_string(),
+                        total: st.total,
+                        remaining: st.remaining,
+                        kcv_hex: st.kcv_hex,
+                        has_xkek: st.has_xkek,
+                    });
+                }
+                "6A88" => out.push(KeyDomainInfo {
+                    domain,
+                    state: "unconfigured".to_string(),
+                    total: 0,
+                    remaining: 0,
+                    kcv_hex: String::new(),
+                    has_xkek: false,
+                }),
+                "6A86" => out.push(KeyDomainInfo {
+                    domain,
+                    state: "absent".to_string(),
+                    total: 0,
+                    remaining: 0,
+                    kcv_hex: String::new(),
+                    has_xkek: false,
+                }),
+                other => {
+                    return Err(DeviceError::new(
+                        "DkekParse",
+                        format!("Key-domain status for domain {domain} failed with SW={other}"),
+                        "Retry; if persistent, capture the trace for a bug report.",
+                    ))
+                }
+            }
+        }
+        Ok(out)
+    })
+}
+
+fn validate_dkek_domain(domain: u8) -> Result<(), DeviceError> {
+    if domain >= 16 {
+        return Err(DeviceError::new(
+            "BadDomain",
+            "Key domain must be 0-15".to_string(),
+            "This is a frontend bug — please report.",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a requested key domain against the device's allocated slots
+/// (read-only check). Reserved-but-unconfigured slots are allowed (the domain
+/// can be created later); slots not reserved at initialization are refused.
+fn validate_key_domain_request(reader: &str, key_domain: Option<u8>) -> Result<Option<u8>, DeviceError> {
+    let Some(domain) = key_domain else {
+        return Ok(None);
+    };
+    validate_dkek_domain(domain)?;
+    match dkek_status(reader.to_string(), domain) {
+        Ok(_) => Ok(Some(domain)),
+        Err(e) if e.code == "NoDkekDomain" => Ok(Some(domain)),
+        Err(e) if e.code == "NoDkekSlot" => Err(DeviceError::new(
+            "BadDomain",
+            format!("Key-domain slot {domain} was not reserved at initialization"),
+            "Pick a reserved domain slot, or initialize the device with key-domain slots first.",
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+/// Import one raw 32-byte share into a key domain (`00 52 00 <domain>` + 32
+/// bytes). The share bytes are kept in a zeroizing buffer so the APDU copy
+/// is cleared after transmission.
+fn dkek_import_raw(
+    reader: String,
+    domain: u8,
+    share: &[u8],
+    pin: Option<String>,
+) -> Result<DkekStatus, DeviceError> {
+    with_card(&reader, |card| {
+        select_hsm(card)?;
+        if let Some(ref p) = pin {
+            verify_pin(card, p)?;
+        }
+        let mut apdu = zeroize::Zeroizing::new(vec![0x00, 0x52, 0x00, domain, 0x20]);
+        apdu.extend_from_slice(share);
+        apdu.push(0x00);
+        let rsp = transmit_on_card(card, &apdu)?;
+        map_key_domain_sw(&rsp, "DKEK share import")?;
         parse_dkek_status(domain, &rsp.data_hex)
     })
 }
@@ -939,20 +1105,14 @@ pub fn dkek_import_share(
     share_hex: String,
     pin: Option<String>,
 ) -> Result<DkekStatus, DeviceError> {
-    if domain >= 16 {
-        return Err(DeviceError::new(
-            "BadDomain",
-            "Key domain must be 0-15".to_string(),
-            "This is a frontend bug — please report.",
-        ));
-    }
-    let share = hex::decode(share_hex.trim()).map_err(|_| {
+    validate_dkek_domain(domain)?;
+    let share = zeroize::Zeroizing::new(hex::decode(share_hex.trim()).map_err(|_| {
         DeviceError::new(
             "BadShare",
             "Share must be 64 hex characters (32 bytes)".to_string(),
-            "Paste one share exactly as generated.",
+            "Paste one share exactly as generated. Encrypted OpenSC .pbe files are imported as files, not hex.",
         )
-    })?;
+    })?);
     if share.len() != 32 {
         return Err(DeviceError::new(
             "BadShare",
@@ -960,18 +1120,47 @@ pub fn dkek_import_share(
             "Paste one share exactly as generated.",
         ));
     }
-    with_card(&reader, |card| {
-        select_hsm(card)?;
-        if let Some(ref p) = pin {
-            verify_pin(card, p)?;
-        }
-        let mut apdu = vec![0x00, 0x52, 0x00, domain, 0x20];
-        apdu.extend_from_slice(&share);
-        apdu.push(0x00);
-        let rsp = transmit_on_card(card, &apdu)?;
-        map_key_domain_sw(&rsp, "DKEK share import")?;
-        parse_dkek_status(domain, &rsp.data_hex)
-    })
+    dkek_import_raw(reader, domain, &share[..], pin)
+}
+
+fn map_share_file_error(err: crate::dkek_share::ShareError) -> DeviceError {
+    use crate::dkek_share::ShareError;
+    match err {
+        ShareError::BadLength | ShareError::BadMagic => DeviceError::new(
+            "BadShareFile",
+            "Not a valid OpenSC DKEK share file".to_string(),
+            "Pick a 64-byte .pbe file created by sc-hsm-tool --create-dkek-share (or its 128-char hex dump).",
+        ),
+        ShareError::EmptyPassword => DeviceError::new(
+            "BadSharePassword",
+            "Enter the password for the OpenSC .pbe share file".to_string(),
+            "Use the password that was set when the share file was created.",
+        ),
+        ShareError::DecryptFailed => DeviceError::new(
+            "BadSharePassword",
+            "Could not decrypt the DKEK share file".to_string(),
+            "Wrong password or corrupted file. Check the password and try again.",
+        ),
+    }
+}
+
+/// Import one DKEK share from an OpenSC `sc-hsm-tool --create-dkek-share`
+/// `.pbe` file (or its 128-char hex dump). The file is decrypted in the
+/// backend; password and decrypted share never leave this call and are
+/// zeroized afterwards. `domain` and `pin` behave like `dkek_import_share`.
+#[tauri::command]
+pub fn import_dkek_share_file(
+    reader: String,
+    domain: u8,
+    file_bytes: Vec<u8>,
+    password: String,
+    pin: Option<String>,
+) -> Result<DkekStatus, DeviceError> {
+    validate_dkek_domain(domain)?;
+    let password = zeroize::Zeroizing::new(password);
+    let share = crate::dkek_share::decrypt_share(&file_bytes, password.as_str())
+        .map_err(map_share_file_error)?;
+    dkek_import_raw(reader, domain, &share[..], pin)
 }
 
 /// Create a DKEK key domain (`00 52 01 <domain>` + 1 count byte, auth required).
@@ -1019,13 +1208,107 @@ pub fn dkek_setup_domain(
         if rsp.sw_hex == "6A86" {
             return Err(DeviceError::new(
                 "DomainExists",
-                format!("Domain {domain} is already set up (SW=6A86)"),
-                "Domains cannot be redefined — pick a fresh domain id.",
+                format!("Domain slot {domain} is already configured or was not reserved at initialization (SW=6A86)"),
+                "Pick an unconfigured reserved slot, or initialize the device with more key-domain slots.",
             ));
         }
         map_key_domain_sw(&rsp, "DKEK domain setup")?;
         parse_dkek_status(domain, &rsp.data_hex)
     })
+}
+
+/// Clear the imported DKEK shares of a configured domain (`00 52 04 <domain>`,
+/// auth required). Keeps the configured share count/slot and resets imported
+/// shares to 0 so the shares can be re-imported; deletes EF_DKEK for the slot.
+/// The domain must already be configured (pre-checked, because the firmware
+/// does not reject p1=04 on an unconfigured 0xFF/0xFF slot).
+#[tauri::command]
+pub fn dkek_clear_domain(reader: String, domain: u8, pin: Option<String>) -> Result<DkekStatus, DeviceError> {
+    validate_dkek_domain(domain)?;
+    // Pre-check: slot must exist and have a configured DKEK share count.
+    let st = dkek_status(reader.clone(), domain)?;
+    if st.total == 0 {
+        return Err(DeviceError::new(
+            "NoDkekDomain",
+            format!("Domain {domain} has no configured DKEK shares to clear"),
+            "Create the domain with a share count first.",
+        ));
+    }
+    with_card(&reader, |card| {
+        select_hsm(card)?;
+        if let Some(ref p) = pin {
+            verify_pin(card, p)?;
+        }
+        let rsp = transmit_on_card(card, &[0x00, 0x52, 0x04, domain, 0x00])?;
+        if rsp.sw_hex == "6982" || rsp.sw_hex == "6985" {
+            return Err(DeviceError::auth_required(
+                "DkekAuth",
+                format!("Clearing domain {domain} needs User-PIN authentication (SW={})", rsp.sw_hex),
+            ));
+        }
+        map_key_domain_sw(&rsp, "DKEK clear shares")?;
+        parse_dkek_status(domain, &rsp.data_hex)
+    })
+}
+
+/// Delete a key-domain slot (`00 52 03 <domain>`, auth required). Firmware
+/// refuses with SW=6A89 if any key still references the domain. On success the
+/// firmware resets the slot to 0xFF/0xFF and (quirk) returns SW=6A88; we verify
+/// the slot ended in `unconfigured` state via a read-only enumeration. After
+/// deletion the reserved slot can be configured again with `dkek_setup_domain`.
+#[tauri::command]
+pub fn dkek_delete_domain(reader: String, domain: u8, pin: Option<String>) -> Result<String, DeviceError> {
+    validate_dkek_domain(domain)?;
+    // Pre-check slot exists (unconfigured slot has nothing to delete).
+    match dkek_status(reader.clone(), domain) {
+        Ok(_) => {}
+        Err(e) => return Err(e),
+    }
+    let accepted = with_card(&reader, |card| {
+        select_hsm(card)?;
+        if let Some(ref p) = pin {
+            verify_pin(card, p)?;
+        }
+        let rsp = transmit_on_card(card, &[0x00, 0x52, 0x03, domain, 0x00])?;
+        if rsp.sw_hex == "6982" || rsp.sw_hex == "6985" {
+            return Err(DeviceError::auth_required(
+                "DkekAuth",
+                format!("Deleting domain {domain} needs User-PIN authentication (SW={})", rsp.sw_hex),
+            ));
+        }
+        if rsp.sw_hex == "6A89" {
+            return Err(DeviceError::new(
+                "DomainInUse",
+                format!("Domain {domain} still contains keys (SW=6A89)"),
+                "Delete all keys assigned to this key domain first.",
+            ));
+        }
+        if rsp.sw_hex == "6A86" {
+            return Err(DeviceError::new(
+                "DomainExists",
+                format!("Domain slot {domain} is not configured or was not reserved (SW=6A86)"),
+                "Nothing to delete for this slot.",
+            ));
+        }
+        if rsp.sw_hex == "9000" || rsp.sw_hex == "6A88" {
+            // 6A88 is the firmware's post-delete success response.
+            return Ok(());
+        }
+        map_key_domain_sw(&rsp, "DKEK delete domain")?;
+        Ok(())
+    })?;
+    let _ = accepted;
+    // Verify slot is now unconfigured (read-only, separate connection).
+    let domains = list_key_domains(reader.clone())?;
+    let slot = domains.iter().find(|d| d.domain == domain);
+    match slot.map(|d| d.state.as_str()) {
+        Some("unconfigured") => Ok(format!("Domain {domain} deleted; slot is unconfigured again.")),
+        other => Err(DeviceError::new(
+            "DomainDeleteFailed",
+            format!("Domain {domain} did not return to unconfigured state (state={other:?})"),
+            "Capture the trace for a bug report.",
+        )),
+    }
 }
 
 fn map_wrap_sw(rsp: &TransmitResult, what: &str) -> Result<(), DeviceError> {
@@ -1048,8 +1331,8 @@ fn map_wrap_sw(rsp: &TransmitResult, what: &str) -> Result<(), DeviceError> {
     if rsp.sw_hex == "6A88" {
         return Err(DeviceError::new(
             "NoDkekDomain",
-            format!("{what}: key has no complete DKEK domain (SW=6A88)"),
-            "Import all DKEK shares first.",
+            format!("{what}: key's key domain has no complete DKEK (SW=6A88)"),
+            "Check the key's key domain: it must exist and have all DKEK shares imported (new keys default to domain 0).",
         ));
     }
     if rsp.sw_hex == "6A82" {
@@ -1807,7 +2090,7 @@ fn curve_name_by_oid(oid: &[u8]) -> Option<&'static str> {
 
 /// Parsed X.509 subject public key: RSA modulus bits or EC point (+ curve).
 #[derive(Debug)]
-enum X509Pubkey {
+pub(crate) enum X509Pubkey {
     Rsa { bits: u32 },
     Ec { point: Vec<u8>, curve: Option<&'static str> },
 }
@@ -1820,7 +2103,7 @@ enum X509Pubkey {
 /// the algorithm is rsaEncryption (inner SEQ of 2 INTEGERs) or ecPublicKey
 /// (named-curve OID + uncompressed point). No signature/chain verification —
 /// management display only, not trust validation.
-fn parse_x509_pubkey(der: &[u8]) -> Option<X509Pubkey> {
+pub(crate) fn parse_x509_pubkey(der: &[u8]) -> Option<X509Pubkey> {
     let outer = parse_tlv(der, 0)?;
     if outer.tag != 0x30 || !outer.constructed || outer.total.end != der.len() {
         return None;
@@ -2054,7 +2337,7 @@ fn rdn(oid: &[u8], tag: u8, value: &str) -> Vec<u8> {
 /// skipped (CN required). The empty attributes element keeps strict parsers
 /// happy (OpenSSL emits it too).
 /// Returns Err when a value is out of range (printable, length-capped).
-fn build_tbs_csr(cn: &str, o: &str, ou: &str, c: &str, spki: &[u8]) -> Result<Vec<u8>, DeviceError> {
+fn build_subject_name(cn: &str, o: &str, ou: &str, c: &str) -> Result<Vec<u8>, DeviceError> {
     let bad = |msg: &str| {
         DeviceError::new(
             "BadSubject",
@@ -2084,7 +2367,11 @@ fn build_tbs_csr(cn: &str, o: &str, ou: &str, c: &str, spki: &[u8]) -> Result<Ve
     if !c.is_empty() {
         subject.extend_from_slice(&rdn(&OID_AT_C, 0x13, &c.to_uppercase()));
     }
-    let subject = der_tlv(0x30, &subject);
+    Ok(der_tlv(0x30, &subject))
+}
+
+fn build_tbs_csr(cn: &str, o: &str, ou: &str, c: &str, spki: &[u8]) -> Result<Vec<u8>, DeviceError> {
+    let subject = build_subject_name(cn, o, ou, c)?;
     let mut tbs = der_tlv(0x02, &[0x00]);
     tbs.extend_from_slice(&subject);
     tbs.extend_from_slice(spki);
@@ -2397,7 +2684,7 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
 /// Extract DER bytes from file content: raw DER or PEM certificate block.
 /// Structural X.509 validation (outer cert + RSA/EC subject public key) is
 /// required — arbitrary ASN.1 SEQUENCEs are rejected before any device write.
-fn extract_der_cert(data: &[u8]) -> Result<Vec<u8>, DeviceError> {
+pub(crate) fn extract_der_cert(data: &[u8]) -> Result<Vec<u8>, DeviceError> {
     let bad = |msg: &str| {
         DeviceError::new(
             "BadCert",
@@ -2846,6 +3133,363 @@ fn assemble_csr(tbs: &[u8], key_type: &str, sig: &[u8]) -> Vec<u8> {
     csr.extend_from_slice(&sig_alg);
     csr.extend_from_slice(&bit);
     der_tlv(0x30, &csr)
+}
+
+const OID_BASIC_CONSTRAINTS: [u8; 3] = [0x55, 0x1D, 0x13];
+const OID_KEY_USAGE: [u8; 3] = [0x55, 0x1D, 0x0F];
+const OID_EXT_KEY_USAGE: [u8; 3] = [0x55, 0x1D, 0x25];
+const OID_EKU_CODE_SIGNING: [u8; 8] = [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CivilUtc {
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+}
+
+/// Convert Unix seconds (UTC) to a civil date/time (Howard Hinnant's algorithm).
+fn civil_utc_from_unix(unix_secs: i64) -> CivilUtc {
+    let days = unix_secs.div_euclid(86_400);
+    let secs = unix_secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (mp + if mp < 10 { 3 } else { -9 }) as u32;
+    if month <= 2 {
+        year += 1;
+    }
+    CivilUtc {
+        year,
+        month,
+        day,
+        hour: (secs / 3_600) as u32,
+        minute: ((secs % 3_600) / 60) as u32,
+        second: (secs % 60) as u32,
+    }
+}
+
+/// X.509 Time (RFC 5280): UTCTime for 1950-2049, GeneralizedTime otherwise.
+fn der_x509_time(unix_secs: i64) -> Vec<u8> {
+    let dt = civil_utc_from_unix(unix_secs);
+    if (1950..=2049).contains(&dt.year) {
+        let s = format!(
+            "{:02}{:02}{:02}{:02}{:02}{:02}Z",
+            dt.year.rem_euclid(100),
+            dt.month,
+            dt.day,
+            dt.hour,
+            dt.minute,
+            dt.second
+        );
+        der_tlv(0x17, s.as_bytes())
+    } else {
+        let s = format!(
+            "{:04}{:02}{:02}{:02}{:02}{:02}Z",
+            dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+        );
+        der_tlv(0x18, s.as_bytes())
+    }
+}
+
+fn x509_sig_alg(key_type: &str) -> Vec<u8> {
+    let mut alg = der_oid(if key_type == "RSA" {
+        &OID_SHA256_RSA
+    } else {
+        &OID_ECDSA_SHA256_X509
+    });
+    if key_type == "RSA" {
+        alg.extend_from_slice(&der_tlv(0x05, &[]));
+    }
+    der_tlv(0x30, &alg)
+}
+
+/// Minimal v3 extensions: BasicConstraints (critical, cA=false), KeyUsage
+/// (critical, digitalSignature [+ keyEncipherment for RSA]), optional EKU
+/// codeSigning. Returns [3] EXPLICIT SEQUENCE OF Extension.
+fn build_x509_extensions(key_type: &str, code_signing: bool) -> Vec<u8> {
+    let mut list = Vec::new();
+    // BasicConstraints ::= SEQUENCE {} (cA defaults FALSE; critical)
+    let mut bc = der_oid(&OID_BASIC_CONSTRAINTS);
+    bc.extend_from_slice(&der_tlv(0x01, &[0xFF]));
+    bc.extend_from_slice(&der_tlv(0x04, &der_tlv(0x30, &[])));
+    list.extend_from_slice(&der_tlv(0x30, &bc));
+
+    // KeyUsage: digitalSignature bit 0; RSA adds keyEncipherment bit 2.
+    let (unused, bits) = if key_type == "RSA" { (5u8, 0xA0u8) } else { (7u8, 0x80u8) };
+    let ku_bits = der_tlv(0x03, &[unused, bits]);
+    let mut ku = der_oid(&OID_KEY_USAGE);
+    ku.extend_from_slice(&der_tlv(0x01, &[0xFF]));
+    ku.extend_from_slice(&der_tlv(0x04, &ku_bits));
+    list.extend_from_slice(&der_tlv(0x30, &ku));
+
+    if code_signing {
+        let eku_seq = der_tlv(0x30, &der_oid(&OID_EKU_CODE_SIGNING));
+        let mut eku = der_oid(&OID_EXT_KEY_USAGE);
+        eku.extend_from_slice(&der_tlv(0x04, &eku_seq));
+        list.extend_from_slice(&der_tlv(0x30, &eku));
+    }
+    der_tlv(0xA3, &der_tlv(0x30, &list))
+}
+
+/// Build TBSCertificate (v3, self-issued: issuer = subject).
+#[allow(clippy::too_many_arguments)]
+fn build_tbs_certificate(
+    cn: &str,
+    o: &str,
+    ou: &str,
+    c: &str,
+    spki: &[u8],
+    key_type: &str,
+    serial: &[u8],
+    not_before: i64,
+    not_after: i64,
+    code_signing: bool,
+) -> Result<Vec<u8>, DeviceError> {
+    let subject = build_subject_name(cn, o, ou, c)?;
+    let sig_alg = x509_sig_alg(key_type);
+    let mut tbs = Vec::new();
+    // version [0] EXPLICIT v3 (INTEGER 2)
+    tbs.extend_from_slice(&der_tlv(0xA0, &der_tlv(0x02, &[0x02])));
+    tbs.extend_from_slice(&der_integer(serial));
+    tbs.extend_from_slice(&sig_alg);
+    tbs.extend_from_slice(&subject); // issuer = subject
+    let mut validity = der_x509_time(not_before);
+    validity.extend_from_slice(&der_x509_time(not_after));
+    tbs.extend_from_slice(&der_tlv(0x30, &validity));
+    tbs.extend_from_slice(&subject);
+    tbs.extend_from_slice(spki);
+    tbs.extend_from_slice(&build_x509_extensions(key_type, code_signing));
+    Ok(der_tlv(0x30, &tbs))
+}
+
+/// Assemble an X.509 Certificate DER from TBS + device signature.
+fn assemble_certificate(tbs: &[u8], key_type: &str, sig: &[u8]) -> Vec<u8> {
+    let sig_alg = x509_sig_alg(key_type);
+    let mut bit = vec![0x00];
+    bit.extend_from_slice(sig);
+    let bit = der_tlv(0x03, &bit);
+    let mut cert = tbs.to_vec();
+    cert.extend_from_slice(&sig_alg);
+    cert.extend_from_slice(&bit);
+    der_tlv(0x30, &cert)
+}
+
+/// Generate a self-signed X.509 v3 certificate for an existing on-device
+/// RSA/EC key. The TBS is signed by the device (`00 68 <id> <algo>`); the
+/// private key never leaves the device. Returns PEM. This certificate is
+/// self-signed and not automatically trusted by Windows.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn generate_self_signed_cert(
+    reader: String,
+    id: u8,
+    spki_hex: Option<String>,
+    cn: String,
+    o: String,
+    ou: String,
+    c: String,
+    validity_days: u32,
+    code_signing: bool,
+    pin: Option<String>,
+) -> Result<String, DeviceError> {
+    if id == 0 {
+        return Err(DeviceError::new(
+            "RefusedCert",
+            "No certificate generation for the device key (ID 0)".to_string(),
+            "Pick a user key id.",
+        ));
+    }
+    if !(1..=3650).contains(&validity_days) {
+        return Err(DeviceError::new(
+            "BadValidity",
+            "Validity must be 1-3650 days".to_string(),
+            "Pick a validity between 1 day and 10 years.",
+        ));
+    }
+    let details = key_details(reader.clone(), id).map_err(|_| {
+        DeviceError::new(
+            "KeyMissing",
+            format!("No key with id {id} on the device"),
+            "Generate or pick an existing key first.",
+        )
+    })?;
+    if details.key_type != "RSA" && details.key_type != "EC" {
+        return Err(DeviceError::new(
+            "RefusedCert",
+            format!("Key {id} is {} — certificate signing needs RSA or EC", details.key_type),
+            "AES keys have no public key; EdDSA/XDH are not supported in this version.",
+        ));
+    }
+    with_card(&reader, |card| {
+        select_hsm(card)?;
+        if let Some(ref p) = pin {
+            verify_pin(card, p)?;
+        }
+        // Resolve SPKI exactly like export_csr: stored CVC first, caller
+        // supplied generation-record SPKI fallback.
+        let spki: Vec<u8>;
+        let (key_type, size_bits, curve) = match read_file_full(card, 0xCE, id)? {
+            Some(cert) if cert.first() != Some(&0x30) => match parse_cvc_pubkey(&cert) {
+                Some(pk) => {
+                    let built = spki_from_cvc(&pk)?;
+                    let summary = parse_spki_pubkey(&built).ok_or_else(|| {
+                        DeviceError::new(
+                            "CertParse",
+                            format!("Stored certificate CE{id:02X} has an unusable public key"),
+                            "Post the Diagnose details for analysis.",
+                        )
+                    })?;
+                    spki = built;
+                    summary
+                }
+                None => {
+                    return Err(DeviceError::new(
+                        "CertParse",
+                        format!("Stored certificate CE{id:02X} has an unexpected CVC layout"),
+                        "Post the Diagnose details for analysis — nothing was changed.",
+                    ))
+                }
+            },
+            _ => {
+                let hex = spki_hex.as_deref().ok_or_else(|| {
+                    DeviceError::new(
+                        "NoPubkey",
+                        format!("No on-device public key for key {id} (no stored certificate, no generation record)"),
+                        "Keys generated outside this app need a stored certificate first; or regenerate the key here.",
+                    )
+                })?;
+                let bytes = hex::decode(hex.trim()).map_err(|_| {
+                    DeviceError::new(
+                        "BadSpki",
+                        "Supplied SPKI is not valid hex".to_string(),
+                        "This is a frontend bug — please report.",
+                    )
+                })?;
+                let summary = parse_spki_pubkey(&bytes).ok_or_else(|| {
+                    DeviceError::new(
+                        "BadSpki",
+                        "Supplied SPKI is not a valid RSA/ECDSA public key".to_string(),
+                        "Regenerate the key in this app to refresh the record.",
+                    )
+                })?;
+                spki = bytes;
+                summary
+            }
+        };
+        let matches = key_type == details.key_type
+            && details.size_bits.is_none_or(|s| s == size_bits)
+            && (details.curve.is_none() || curve.is_none() || details.curve == curve);
+        if !matches {
+            return Err(DeviceError::new(
+                "CertKeyMismatch",
+                "Public key does not match the on-device key (type/size/curve)".to_string(),
+                "Reload and retry; if persistent, capture the trace.",
+            ));
+        }
+        let mut serial = [0u8; 16];
+        getrandom::fill(&mut serial).map_err(|_| {
+            DeviceError::new(
+                "CertGenFailed",
+                "Could not generate a random certificate serial".to_string(),
+                "Retry; if persistent, capture the trace for a bug report.",
+            )
+        })?;
+        serial[0] &= 0x7F; // positive integer
+        if serial.iter().all(|&b| b == 0) {
+            serial[15] = 1;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .map_err(|_| {
+                DeviceError::new(
+                    "CertGenFailed",
+                    "Host clock is before Unix epoch".to_string(),
+                    "Check the system clock and retry.",
+                )
+            })?;
+        let not_before = now - 300; // small clock-skew allowance
+        let not_after = now + (validity_days as i64) * 86_400;
+        let tbs = build_tbs_certificate(
+            cn.trim(),
+            o.trim(),
+            ou.trim(),
+            c.trim(),
+            &spki,
+            &key_type,
+            &serial,
+            not_before,
+            not_after,
+            code_signing,
+        )?;
+        if tbs.len() > 1024 {
+            return Err(DeviceError::new(
+                "SubjectTooLong",
+                format!("Certificate request info is {} bytes (cap 1024)", tbs.len()),
+                "Use shorter subject fields or disable code-signing EKU.",
+            ));
+        }
+        let algo: u8 = if key_type == "RSA" { 0x33 } else { 0x73 };
+        let apdu = case4(0x00, 0x68, id, algo, &tbs).ok_or_else(|| {
+            DeviceError::new(
+                "SignFailed",
+                "Could not encode signature APDU".to_string(),
+                "This is a frontend bug — please report.",
+            )
+        })?;
+        let rsp = transmit_on_card(card, &apdu)?;
+        if rsp.sw_hex == "6982" {
+            return Err(DeviceError::auth_required(
+                "CertAuth",
+                "Certificate signing needs User-PIN authentication (SW=6982)".to_string(),
+            ));
+        }
+        if rsp.sw_hex == "6985" {
+            return Err(DeviceError::new(
+                "SignNotAllowed",
+                "Key refuses signing with this algorithm (SW=6985)".to_string(),
+                "The key's purpose restrictions or counter forbid it. Check the key details.",
+            ));
+        }
+        if rsp.sw_hex == "6A82" {
+            return Err(DeviceError::new(
+                "KeyMissing",
+                format!("Key {id} vanished before signing (SW=6A82)"),
+                "Reload the key list.",
+            ));
+        }
+        if rsp.sw_hex == "6A84" {
+            return Err(DeviceError::new(
+                "CounterExhausted",
+                "Key usage counter is exhausted (SW=6A84)".to_string(),
+                "This key cannot sign anymore.",
+            ));
+        }
+        if rsp.sw_hex != "9000" {
+            return Err(DeviceError::new(
+                "SignFailed",
+                format!("Device signature failed with SW={}", rsp.sw_hex),
+                "Nothing was changed. Retry; if persistent, capture the trace.",
+            ));
+        }
+        let sig = hex::decode(&rsp.data_hex).unwrap_or_default();
+        if sig.is_empty() {
+            return Err(DeviceError::new(
+                "SignFailed",
+                "Device returned an empty signature".to_string(),
+                "Retry; if persistent, capture the trace for a bug report.",
+            ));
+        }
+        Ok(pem_wrap(&assemble_certificate(&tbs, &key_type, &sig), "CERTIFICATE"))
+    })
 }
 
 /// One file entry from ENUMERATE OBJECTS (`80 58`).
@@ -3486,7 +4130,19 @@ pub fn key_details(reader: String, id: u8) -> Result<KeyDetails, DeviceError> {
                 }
             }
         } else if let Some(n) = size_int {
-            if [128, 192, 256, 512].contains(&n) {
+            let usage_hint = c4.as_ref().and_then(|b| parse_usage(b));
+            // PKCS#15 size sets overlap (AES-256 vs EC P-256/P-384/...).
+            // EC usage has sign/derive bits and no decrypt bit; AES has
+            // encrypt/decrypt and no sign/derive (verified usage words:
+            // AES 0x0803, EC 0x0104). Use usage as the tie-breaker.
+            let looks_ec = usage_hint
+                .is_some_and(|u| (u & (0x04 | 0x100)) != 0 && (u & 0x02) == 0);
+            let ec_bits = [192u32, 224, 255, 256, 384, 448, 456, 521];
+            if looks_ec && ec_bits.contains(&n) {
+                key_type = "EC".to_string();
+                type_source = "heuristic".to_string();
+                size_bits = Some(n);
+            } else if [128, 192, 256, 512].contains(&n) {
                 key_type = "AES".to_string();
                 type_source = "heuristic".to_string();
                 size_bits = Some(n);
@@ -3621,7 +4277,9 @@ pub fn gen_aes(
     bits: u16,
     label: Option<String>,
     pin: Option<String>,
+    key_domain: Option<u8>,
 ) -> Result<GenResult, DeviceError> {
+    let key_domain = validate_key_domain_request(&reader, key_domain)?;
     let p2 = match bits {
         128 => 0xB0,
         192 => 0xB1,
@@ -3644,7 +4302,15 @@ pub fn gen_aes(
             verify_pin(card, p).map_err(|e| e.at_step("VERIFY"))?;
         }
         let id = first_free_id(card).map_err(|e| e.at_step("LIST"))?;
-        let rsp = transmit_on_card(card, &[0x00, 0x48, id, p2, 0x00]).map_err(|e| e.at_step("GENERATE"))?;
+        // AES keygen has no GAK; when a key domain is requested append the
+        // metadata TLV as APDU data (firmware find_and_store_meta_key reads
+        // tag 0x92 from apdu.data).
+        let rsp = if let Some(domain) = key_domain {
+            transmit_on_card(card, &[0x00, 0x48, id, p2, 0x03, 0x92, 0x01, domain, 0x00])
+                .map_err(|e| e.at_step("GENERATE"))?
+        } else {
+            transmit_on_card(card, &[0x00, 0x48, id, p2, 0x00]).map_err(|e| e.at_step("GENERATE"))?
+        };
         map_gen_result(&rsp, &format!("AES-{bits} generation"), id)?;
         let mut message = format!("AES-{bits} generated as ID {id}.");
         let mut label_written = false;
@@ -3727,6 +4393,7 @@ fn gak_meta(
     base: Vec<u8>,
     use_counter: Option<u32>,
     algorithms: Option<Vec<u8>>,
+    key_domain: Option<u8>,
     allowed: &[u8],
     what: &str,
 ) -> Result<Vec<u8>, DeviceError> {
@@ -3754,6 +4421,10 @@ fn gak_meta(
         gak.push(algos.len() as u8);
         gak.extend_from_slice(&algos);
     }
+    if let Some(domain) = key_domain {
+        validate_dkek_domain(domain)?;
+        gak.extend_from_slice(&[0x92, 0x01, domain]);
+    }
     Ok(gak)
 }
 
@@ -3772,6 +4443,7 @@ pub fn gen_rsa(
     pin: Option<String>,
     use_counter: Option<u32>,
     algorithms: Option<Vec<u8>>,
+    key_domain: Option<u8>,
 ) -> Result<GenResult, DeviceError> {
     if ![1024, 2048, 3072, 4096].contains(&bits) {
         return Err(DeviceError::new(
@@ -3783,10 +4455,11 @@ pub fn gen_rsa(
     if let Some(ref l) = label {
         validate_label(l)?;
     }
+    let key_domain = validate_key_domain_request(&reader, key_domain)?;
     let gak = gak_rsa(bits).ok_or_else(|| {
         DeviceError::new("GenFailed", "Failed to build GAK request".to_string(), "Please report this bug.")
     })?;
-    let gak = gak_meta(gak, use_counter, algorithms, &RSA_ALGOS, "RSA")?;
+    let gak = gak_meta(gak, use_counter, algorithms, key_domain, &RSA_ALGOS, "RSA")?;
     if gak.len() > 255 {
         return Err(DeviceError::new(
             "GenFailed",
@@ -3984,10 +4657,12 @@ pub fn gen_ec(
     pin: Option<String>,
     use_counter: Option<u32>,
     algorithms: Option<Vec<u8>>,
+    key_domain: Option<u8>,
 ) -> Result<GenResult, DeviceError> {
     if let Some(ref l) = label {
         validate_label(l)?;
     }
+    let key_domain = validate_key_domain_request(&reader, key_domain)?;
     let gak = gak_ec(&curve).ok_or_else(|| {
         DeviceError::new(
             "BadCurve",
@@ -3995,7 +4670,7 @@ pub fn gen_ec(
             "This is a frontend bug — please report.",
         )
     })?;
-    let gak = gak_meta(gak, use_counter, algorithms, &EC_ALGOS, "EC")?;
+    let gak = gak_meta(gak, use_counter, algorithms, key_domain, &EC_ALGOS, "EC")?;
     with_card(&reader, |card| {
         select_hsm(card)?;
         if let Some(ref p) = pin {
@@ -4146,18 +4821,23 @@ mod tests {
     fn gak_meta_tags() {
         let base = gak_rsa(2048).expect("base builds");
         // Counter + algorithms appended as top-level siblings.
-        let meta = gak_meta(base.clone(), Some(1000), Some(vec![0x43, 0x33]), &RSA_ALGOS, "RSA")
+        let meta = gak_meta(base.clone(), Some(1000), Some(vec![0x43, 0x33]), None, &RSA_ALGOS, "RSA")
             .expect("meta builds");
         assert!(meta.windows(6).any(|w| w == [0x90, 0x04, 0x00, 0x00, 0x03, 0xE8]));
         assert!(meta.windows(4).any(|w| w == [0x91, 0x02, 0x43, 0x33]));
+        // Key-domain tag 0x92 appended when requested.
+        let with_domain = gak_meta(base.clone(), None, None, Some(3), &RSA_ALGOS, "RSA")
+            .expect("domain meta builds");
+        assert_eq!(&with_domain[with_domain.len() - 3..], &[0x92, 0x01, 0x03]);
+        assert!(gak_meta(base.clone(), None, None, Some(16), &RSA_ALGOS, "RSA").is_err());
         // Nothing appended without options.
-        let plain = gak_meta(base.clone(), None, None, &RSA_ALGOS, "RSA").expect("plain builds");
+        let plain = gak_meta(base.clone(), None, None, None, &RSA_ALGOS, "RSA").expect("plain builds");
         assert_eq!(plain, base);
         // Guardrails.
-        assert!(gak_meta(base.clone(), Some(0), None, &RSA_ALGOS, "RSA").is_err());
-        assert!(gak_meta(base.clone(), None, Some(vec![]), &RSA_ALGOS, "RSA").is_err());
-        assert!(gak_meta(base.clone(), None, Some(vec![0x73]), &RSA_ALGOS, "RSA").is_err());
-        assert!(gak_meta(base, None, Some(vec![0x73]), &EC_ALGOS, "EC").is_ok());
+        assert!(gak_meta(base.clone(), Some(0), None, None, &RSA_ALGOS, "RSA").is_err());
+        assert!(gak_meta(base.clone(), None, Some(vec![]), None, &RSA_ALGOS, "RSA").is_err());
+        assert!(gak_meta(base.clone(), None, Some(vec![0x73]), None, &RSA_ALGOS, "RSA").is_err());
+        assert!(gak_meta(base, None, Some(vec![0x73]), None, &EC_ALGOS, "EC").is_ok());
     }
 
     #[test]
@@ -4361,6 +5041,118 @@ mod tests {
     }
 
     #[test]
+    fn x509_time_vectors() {
+        let t0 = civil_utc_from_unix(0);
+        assert_eq!((t0.year, t0.month, t0.day, t0.hour, t0.minute, t0.second), (1970, 1, 1, 0, 0, 0));
+        let t1 = civil_utc_from_unix(1_700_000_000);
+        assert_eq!((t1.year, t1.month, t1.day, t1.hour, t1.minute, t1.second), (2023, 11, 14, 22, 13, 20));
+        let t2 = civil_utc_from_unix(951_782_400); // leap day
+        assert_eq!((t2.year, t2.month, t2.day), (2000, 2, 29));
+        let t3 = civil_utc_from_unix(2_524_608_000);
+        assert_eq!((t3.year, t3.month, t3.day, t3.hour, t3.minute, t3.second), (2050, 1, 1, 0, 0, 0));
+        assert_eq!(der_x509_time(0), der_tlv(0x17, b"700101000000Z"));
+        assert_eq!(der_x509_time(951_782_400), der_tlv(0x17, b"000229000000Z"));
+        assert_eq!(der_x509_time(2_524_608_000), der_tlv(0x18, b"20500101000000Z"));
+    }
+
+    #[test]
+    fn x509_tbs_and_assembly_shape() {
+        let spki = synth_rsa_spki(256);
+        let serial = [0x01u8, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        let tbs = build_tbs_certificate(
+            "pico.test",
+            "ACME",
+            "Lab",
+            "de",
+            &spki,
+            "RSA",
+            &serial,
+            0,
+            86_400,
+            false,
+        )
+        .expect("tbs builds");
+        let outer = parse_tlv(&tbs, 0).expect("tbs parses");
+        assert_eq!(outer.tag, 0x30);
+        assert_eq!(outer.total.end, tbs.len());
+        let kids = children(&tbs, &outer.content).expect("tbs kids");
+        // [0] version, serial, sigAlg, issuer, validity, subject, SPKI, [3] extensions
+        assert_eq!(kids.len(), 8);
+        assert_eq!(
+            kids.iter().map(|k| k.tag).collect::<Vec<_>>(),
+            vec![0xA0, 0x02, 0x30, 0x30, 0x30, 0x30, 0x30, 0xA3]
+        );
+        assert_eq!(&tbs[kids[0].content.clone()], &[0x02, 0x01, 0x02]);
+        // issuer == subject
+        assert_eq!(&tbs[kids[3].content.clone()], &tbs[kids[5].content.clone()]);
+        // SPKI unchanged
+        assert_eq!(&tbs[kids[6].total.clone()], &spki[..]);
+        // Extensions [3] -> SEQ -> 2 Extensions (BasicConstraints + KeyUsage)
+        let ext_seq = parse_tlv(&tbs, kids[7].content.start).expect("ext seq");
+        assert_eq!(ext_seq.tag, 0x30);
+        let exts = children(&tbs, &ext_seq.content).expect("ext list");
+        assert_eq!(exts.len(), 2);
+        // EKU adds a third extension
+        let tbs_cs = build_tbs_certificate(
+            "pico.test", "", "", "", &spki, "RSA", &serial, 0, 86_400, true,
+        )
+        .expect("tbs with eku builds");
+        let outer_cs = parse_tlv(&tbs_cs, 0).expect("parses");
+        let kids_cs = children(&tbs_cs, &outer_cs.content).expect("kids");
+        let ext_seq_cs = parse_tlv(&tbs_cs, kids_cs[7].content.start).expect("ext seq");
+        assert_eq!(children(&tbs_cs, &ext_seq_cs.content).expect("exts").len(), 3);
+
+        let sig = vec![0xAA; 16];
+        let cert = assemble_certificate(&tbs, "RSA", &sig);
+        let outer_c = parse_tlv(&cert, 0).expect("cert parses");
+        let ckids = children(&cert, &outer_c.content).expect("cert kids");
+        assert_eq!(ckids.len(), 3);
+        assert_eq!((ckids[0].tag, ckids[1].tag, ckids[2].tag), (0x30, 0x30, 0x03));
+        assert_eq!(&cert[ckids[0].total.clone()], &tbs[..]);
+        let alg = children(&cert, &ckids[1].content).expect("alg kids");
+        assert_eq!(alg.len(), 2); // RSA OID + NULL
+        assert_eq!(&cert[alg[0].content.clone()], &OID_SHA256_RSA);
+        // EC has no NULL parameter and DER signature bytes copied verbatim.
+        let ec_sig = vec![0x30, 0x44, 0x02, 0x20];
+        let ec_cert = assemble_certificate(&tbs, "EC", &ec_sig);
+        let ec_outer = parse_tlv(&ec_cert, 0).expect("ec cert parses");
+        let ec_kids = children(&ec_cert, &ec_outer.content).expect("kids");
+        let ec_alg = children(&ec_cert, &ec_kids[1].content).expect("alg");
+        assert_eq!(ec_alg.len(), 1);
+        assert_eq!(&ec_cert[ec_alg[0].content.clone()], &OID_ECDSA_SHA256_X509);
+        let bit = &ec_cert[ec_kids[2].content.clone()];
+        assert_eq!(&bit[..2], &[0x00, 0x30]);
+    }
+
+    #[test]
+    fn data_object_descriptor_roundtrip() {
+        let pub_desc = build_dcod("my-public", "my-app", [0xCF, 0x05], false);
+        let parsed = parse_dcod(&pub_desc).expect("public dcod parses");
+        assert_eq!(parsed.label, "my-public");
+        assert_eq!(parsed.application, "my-app");
+        assert_eq!(parsed.fid, [0xCF, 0x05]);
+        assert!(!parsed.protected);
+        // OpenSC-compatible commonObjectFlags BIT STRING (modifiable 06 40).
+        assert!(pub_desc.windows(4).any(|w| w == [0x03, 0x02, 0x06, 0x40]));
+        let prot_desc = build_dcod("my-secret", "pico-hsm-app", [0xCD, 0x07], true);
+        let parsed = parse_dcod(&prot_desc).expect("protected dcod parses");
+        assert_eq!(parsed.label, "my-secret");
+        assert_eq!(parsed.fid, [0xCD, 0x07]);
+        assert!(parsed.protected);
+        // Private + modifiable flags (06 C0) and authId=01 octet string.
+        assert!(prot_desc.windows(4).any(|w| w == [0x03, 0x02, 0x06, 0xC0]));
+        assert!(prot_desc.windows(3).any(|w| w == [0x04, 0x01, 0x01]));
+        // Outer SEQUENCE contains 3 children: COA, commonDataObjectAttributes, A1 path.
+        let outer = parse_tlv(&prot_desc, 0).expect("outer");
+        let kids = children(&prot_desc, &outer.content).expect("kids");
+        assert_eq!(kids.len(), 3);
+        assert_eq!((kids[0].tag, kids[1].tag, kids[2].tag), (0x30, 0x30, 0xA1));
+        // Reject garbage / wrong FID prefix.
+        assert!(parse_dcod(&pub_desc[..pub_desc.len() - 1]).is_none());
+        assert!(parse_dcod(&build_dcod("x", "y", [0xCC, 0x01], false)).is_none());
+    }
+
+    #[test]
     fn init_tlv_vectors() {
         // Minimal: PINs + retries, no DKEK tag. SO-PIN is 16 hex -> 8 bytes.
         let t = build_init_tlv("123456", "3031323334353637", 3, DkekSetup::None).expect("minimal builds");
@@ -4374,6 +5166,12 @@ mod tests {
         assert_eq!(&r[r.len() - 3..], &[0x92, 0x01, 0x00]);
         let s = build_init_tlv("123456", "3031323334353637", 3, DkekSetup::Slots(2)).expect("slots builds");
         assert_eq!(&s[s.len() - 3..], &[0x92, 0x01, 0x02]);
+        // Multi-domain init uses tag 0x97 (reserve N key-domain slots).
+        let d = build_init_tlv("123456", "3031323334353637", 3, DkekSetup::KeyDomains(4)).expect("domains build");
+        assert_eq!(&d[d.len() - 3..], &[0x97, 0x01, 0x04]);
+        assert!(!d.windows(3).any(|w| w == [0x92, 0x01, 0x04]));
+        assert!(build_init_tlv("123456", "3031323334353637", 3, DkekSetup::KeyDomains(0)).is_err());
+        assert!(build_init_tlv("123456", "3031323334353637", 3, DkekSetup::KeyDomains(17)).is_err());
         assert!(s.len() < 255, "init TLV fits short APDU");
         // Rejections.
         assert!(build_init_tlv("12345", "3031323334353637", 3, DkekSetup::None).is_err());
@@ -4561,5 +5359,518 @@ pub fn delete_key(
             }
         }
         Ok(DeleteResult { id, deleted, missing })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// PKCS#15 data objects (DCOD descriptor 0xC9xx + data file 0xCFxx public or
+// 0xCDxx PIN-protected). Read-only list; import/export/delete need User-PIN
+// for writes and for protected reads.
+// ---------------------------------------------------------------------------
+
+const MAX_DATA_OBJECT_BYTES: usize = 16_384;
+const DCOD_PREFIX: u8 = 0xC9;
+const DATA_PUB_PREFIX: u8 = 0xCF;
+const DATA_PROT_PREFIX: u8 = 0xCD;
+
+#[derive(Debug, Serialize, Clone)]
+pub struct DataObjectEntry {
+    pub descriptor_fid: String,
+    pub data_fid: String,
+    pub label: String,
+    pub application: String,
+    pub protected: bool,
+    /// Data length; None when protected and not readable unauthenticated.
+    pub size: Option<usize>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct DataObjectExport {
+    pub descriptor_fid: String,
+    pub data_fid: String,
+    pub label: String,
+    pub application: String,
+    pub protected: bool,
+    pub data_hex: String,
+}
+
+#[derive(Debug, Clone)]
+struct DcodDescriptor {
+    label: String,
+    application: String,
+    fid: [u8; 2],
+    protected: bool,
+}
+
+fn validate_text_field(value: &str, what: &str, required: bool) -> Result<(), DeviceError> {
+    let v = value.trim();
+    if v.is_empty() {
+        if required {
+            return Err(DeviceError::new("BadLabel", format!("{what} must not be empty"), "Enter a short label."));
+        }
+        return Ok(());
+    }
+    if v.len() > 64 || !v.bytes().all(|b| (0x20..0x7F).contains(&b)) {
+        return Err(DeviceError::new(
+            "BadLabel",
+            format!("{what} must be 1-64 printable ASCII characters"),
+            "Use a short printable value.",
+        ));
+    }
+    Ok(())
+}
+
+fn find_octet2(raw: &[u8], range: &std::ops::Range<usize>) -> Option<[u8; 2]> {
+    for kid in children(raw, range)? {
+        if kid.tag == 0x04 && kid.content.len() == 2 {
+            return Some([raw[kid.content.start], raw[kid.content.start + 1]]);
+        }
+        if kid.constructed {
+            if let Some(f) = find_octet2(raw, &kid.content) {
+                return Some(f);
+            }
+        }
+    }
+    None
+}
+
+fn first_string(raw: &[u8], range: &std::ops::Range<usize>) -> Option<String> {
+    for kid in children(raw, range)? {
+        if matches!(kid.tag, 0x0C | 0x13 | 0x16 | 0x14) {
+            return Some(String::from_utf8_lossy(&raw[kid.content.clone()]).to_string());
+        }
+    }
+    None
+}
+
+fn parse_dcod(raw: &[u8]) -> Option<DcodDescriptor> {
+    let outer = parse_tlv(raw, 0)?;
+    if outer.tag != 0x30 || outer.total.end != raw.len() {
+        return None;
+    }
+    let kids = children(raw, &outer.content)?;
+    let coa = kids.first().filter(|k| k.tag == 0x30)?;
+    let coa_kids = children(raw, &coa.content)?;
+    let label = first_string(raw, &coa.content)?;
+    let explicit_auth = coa_kids
+        .iter()
+        .any(|k| k.tag == 0x04 && raw[k.content.clone()].first() == Some(&0x01));
+    let application = kids
+        .get(1)
+        .filter(|k| k.tag == 0x30)
+        .and_then(|k| first_string(raw, &k.content))
+        .unwrap_or_default();
+    let fid = kids
+        .iter()
+        .find(|k| k.tag == 0xA1)
+        .and_then(|a1| if a1.constructed { find_octet2(raw, &a1.content) } else { None })?;
+    if fid[0] != DATA_PUB_PREFIX && fid[0] != DATA_PROT_PREFIX {
+        return None;
+    }
+    let protected = explicit_auth || fid[0] == DATA_PROT_PREFIX;
+    Some(DcodDescriptor {
+        label,
+        application,
+        fid,
+        protected,
+    })
+}
+
+/// Build a PKCS#15 DataObjectDescription (DCOD) compatible with OpenSC /
+/// SmartCard-HSM conventions (label, flags, optional authId=1 + A1 path FID).
+fn build_dcod(label: &str, application: &str, fid: [u8; 2], protected: bool) -> Vec<u8> {
+    let mut coa = der_tlv(0x0C, label.as_bytes());
+    // commonObjectFlags BIT STRING, DER contents are unused-bits octet +
+    // bit octets: 06 40 = modifiable (flags 0x2), 06 C0 = modifiable +
+    // private (flags 0x3, SC_PKCS15_CO_FLAG_PRIVATE | MODIFIABLE).
+    // OpenSC's PKCS#11 module only exposes a PIN-protected data object on
+    // the user-PIN slot when this private bit and authId=1 are both present.
+    coa.extend_from_slice(&der_tlv(
+        0x03,
+        &[0x06, if protected { 0xC0 } else { 0x40 }],
+    ));
+    if protected {
+        coa.extend_from_slice(&der_tlv(0x04, &[0x01]));
+    }
+    let coa = der_tlv(0x30, &coa);
+    let common_data = der_tlv(0x30, &der_tlv(0x0C, application.as_bytes()));
+    let path = der_tlv(0xA1, &der_tlv(0x30, &der_tlv(0x04, &fid)));
+    let mut body = coa;
+    body.extend_from_slice(&common_data);
+    body.extend_from_slice(&path);
+    der_tlv(0x30, &body)
+}
+
+fn list_fid_pairs(card: &pcsc::Card) -> Result<Vec<(u8, u8)>, DeviceError> {
+    let rsp = transmit_on_card(card, &[0x80, 0x58, 0x00, 0x00, 0x00])?;
+    if rsp.sw_hex != "9000" {
+        return Err(DeviceError::new(
+            "ListFailed",
+            format!("ENUMERATE OBJECTS failed with SW={}", rsp.sw_hex),
+            "Check firmware version (>= 5.x expected).",
+        ));
+    }
+    let raw = hex::decode(&rsp.data_hex).unwrap_or_default();
+    if raw.len() % 2 != 0 {
+        return Err(DeviceError::new(
+            "ListParse",
+            format!("Expected even-length FID list, got {} byte(s)", raw.len()),
+            "Capture the trace for a bug report.",
+        ));
+    }
+    Ok(raw
+        .chunks_exact(2)
+        .filter(|p| !(p[0] == 0 && p[1] == 0))
+        .map(|p| (p[0], p[1]))
+        .collect())
+}
+
+/// Read a data file; maps SW 6982/6983/6984 to auth_required.
+fn read_data_file_auth(card: &pcsc::Card, hi: u8, lo: u8) -> Result<Option<Vec<u8>>, DeviceError> {
+    let mut raw = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let off = (offset & 0xFFFF) as u16;
+        let apdu = vec![
+            0x00, 0xB1, hi, lo, 0x04, 0x54, 0x02, (off >> 8) as u8, (off & 0xFF) as u8, 0x00,
+        ];
+        let rsp = transmit_raw(card, &apdu)?;
+        if rsp.sw_hex == "6A82" {
+            return Ok(None);
+        }
+        if matches!(rsp.sw_hex.as_str(), "6982" | "6983" | "6984") {
+            return Err(DeviceError::auth_required(
+                "DataAuth",
+                format!("Data object {hi:02X}{lo:02X} needs User-PIN authentication (SW={})", rsp.sw_hex),
+            ));
+        }
+        if rsp.sw_hex != "9000" && rsp.sw_hex != "6282" {
+            return Err(DeviceError::new(
+                "ReadFailed",
+                format!("READ BINARY {hi:02X}{lo:02X} failed with SW={}", rsp.sw_hex),
+                "Retry; if persistent, capture the trace for a bug report.",
+            ));
+        }
+        let chunk = hex::decode(&rsp.data_hex).unwrap_or_default();
+        if chunk.is_empty() {
+            break;
+        }
+        raw.extend_from_slice(&chunk);
+        offset += chunk.len();
+        if raw.len() > MAX_DATA_OBJECT_BYTES + 1024 {
+            return Err(DeviceError::new(
+                "DataObjectFailed",
+                format!("Data object {hi:02X}{lo:02X} exceeds the supported size"),
+                "Only objects up to 16 KiB are supported in this app version.",
+            ));
+        }
+        if rsp.sw_hex == "9000" && chunk.len() < 256 {
+            break;
+        }
+    }
+    Ok(Some(raw))
+}
+
+fn write_data_chunks(card: &pcsc::Card, hi: u8, lo: u8, data: &[u8]) -> Result<(), DeviceError> {
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let take = (data.len() - offset).min(200);
+        let apdu = update_payload(hi, lo, offset, &data[offset..offset + take]).ok_or_else(|| {
+            DeviceError::new(
+                "DataObjectFailed",
+                format!("Could not encode UPDATE EF for {hi:02X}{lo:02X}"),
+                "Object too large for a single chunk.",
+            )
+        })?;
+        let rsp = transmit_on_card(card, &apdu)?;
+        if matches!(rsp.sw_hex.as_str(), "6982" | "6983" | "6984") {
+            return Err(DeviceError::auth_required(
+                "DataAuth",
+                format!("Writing data object needs User-PIN authentication (SW={})", rsp.sw_hex),
+            ));
+        }
+        if rsp.sw_hex != "9000" {
+            return Err(DeviceError::new(
+                "DataObjectFailed",
+                format!("Write of {hi:02X}{lo:02X} at offset {offset} failed with SW={}", rsp.sw_hex),
+                "Device flash may be full or the data object is too large.",
+            ));
+        }
+        offset += take;
+    }
+    Ok(())
+}
+
+fn delete_fid_auth(card: &pcsc::Card, hi: u8, lo: u8) -> Result<bool, DeviceError> {
+    let rsp = transmit_on_card(card, &[0x00, 0xE4, 0x00, 0x00, 0x02, hi, lo, 0x00])?;
+    match rsp.sw_hex.as_str() {
+        "9000" => Ok(true),
+        "6A82" => Ok(false),
+        "6982" | "6983" | "6984" => Err(DeviceError::auth_required(
+            "DataAuth",
+            format!("Deleting data object needs User-PIN authentication (SW={})", rsp.sw_hex),
+        )),
+        other => Err(DeviceError::new(
+            "DataObjectFailed",
+            format!("Delete of {hi:02X}{lo:02X} failed with SW={other}"),
+            "Retry; if persistent, capture the trace for a bug report.",
+        )),
+    }
+}
+
+fn parse_fid_hex(fid_hex: &str) -> Result<(u8, u8), DeviceError> {
+    let f = fid_hex.trim().to_uppercase();
+    if f.len() != 4 || !f.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(DeviceError::new(
+            "BadFid",
+            "FID must be 4 hex chars (e.g. C901)".to_string(),
+            "This is a frontend bug — please report.",
+        ));
+    }
+    let hi = u8::from_str_radix(&f[0..2], 16).map_err(|_| DeviceError::new("BadFid", "Bad FID".into(), "Reload."))?;
+    let lo = u8::from_str_radix(&f[2..4], 16).map_err(|_| DeviceError::new("BadFid", "Bad FID".into(), "Reload."))?;
+    Ok((hi, lo))
+}
+
+/// List PKCS#15 data objects (reads DCOD descriptors via ENUMERATE OBJECTS).
+/// Public data files are read to determine size; protected sizes are unknown
+/// without login (None).
+#[tauri::command]
+pub fn list_data_objects(reader: String) -> Result<Vec<DataObjectEntry>, DeviceError> {
+    with_card(&reader, |card| {
+        select_hsm(card)?;
+        let pairs = list_fid_pairs(card)?;
+        let mut out = Vec::new();
+        for (hi, lo) in pairs {
+            if hi != DCOD_PREFIX {
+                continue;
+            }
+            let raw = match read_file_full(card, DCOD_PREFIX, lo)? {
+                Some(r) => r,
+                None => continue,
+            };
+            let desc = match parse_dcod(&raw) {
+                Some(d) => d,
+                None => continue,
+            };
+            let size = if !desc.protected {
+                read_file_full(card, desc.fid[0], desc.fid[1])?.map(|d| d.len())
+            } else {
+                None
+            };
+            out.push(DataObjectEntry {
+                descriptor_fid: format!("{DCOD_PREFIX:02X}{lo:02X}"),
+                data_fid: format!("{:02X}{:02X}", desc.fid[0], desc.fid[1]),
+                label: desc.label,
+                application: desc.application,
+                protected: desc.protected,
+                size,
+            });
+        }
+        out.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+        Ok(out)
+    })
+}
+
+/// Import a new data object (1-16384 bytes). Public objects use 0xCFxx,
+/// PIN-protected objects use 0xCDxx; both get a 0xC9xx DCOD descriptor.
+/// Requires User-PIN authentication; verifies read-back and cleans up on error.
+#[tauri::command]
+pub fn import_data_object(
+    reader: String,
+    label: String,
+    application: String,
+    protected: bool,
+    data_bytes: Vec<u8>,
+    pin: Option<String>,
+) -> Result<DataObjectEntry, DeviceError> {
+    let label = label.trim().to_string();
+    let application = {
+        let a = application.trim();
+        if a.is_empty() { "pico-hsm-app".to_string() } else { a.to_string() }
+    };
+    validate_text_field(&label, "Label", true)?;
+    validate_text_field(&application, "Application", false)?;
+    if data_bytes.is_empty() || data_bytes.len() > MAX_DATA_OBJECT_BYTES {
+        return Err(DeviceError::new(
+            "DataObjectFailed",
+            format!("Data object size must be 1-{MAX_DATA_OBJECT_BYTES} bytes"),
+            "Pick a non-empty file up to 16 KiB.",
+        ));
+    }
+    with_card(&reader, |card| {
+        select_hsm(card)?;
+        if let Some(ref p) = pin {
+            verify_pin(card, p)?;
+        }
+        let pairs = list_fid_pairs(card)?;
+        let mut used_data: Vec<[u8; 2]> = Vec::new();
+        let mut used_desc_ids: Vec<u8> = Vec::new();
+        let mut labels: Vec<String> = Vec::new();
+        for (hi, lo) in pairs {
+            if hi != DCOD_PREFIX {
+                continue;
+            }
+            used_desc_ids.push(lo);
+            if let Some(raw) = read_file_full(card, DCOD_PREFIX, lo)? {
+                if let Some(d) = parse_dcod(&raw) {
+                    used_data.push(d.fid);
+                    labels.push(d.label.to_lowercase());
+                }
+            }
+        }
+        if labels.iter().any(|l| l == &label.to_lowercase()) {
+            return Err(DeviceError::new(
+                "DataObjectExists",
+                format!("A data object labelled '{label}' already exists"),
+                "Use a unique label or delete the existing object first.",
+            ));
+        }
+        let data_prefix = if protected { DATA_PROT_PREFIX } else { DATA_PUB_PREFIX };
+        let data_id = (1u8..=255)
+            .find(|id| !used_data.iter().any(|f| f[0] == data_prefix && f[1] == *id))
+            .ok_or_else(|| {
+                DeviceError::new(
+                    "DataObjectFailed",
+                    format!("No free data object slot in prefix {data_prefix:02X}"),
+                    "Delete an unused data object first.",
+                )
+            })?;
+        let desc_id = (1u8..=255)
+            .find(|id| !used_desc_ids.contains(id))
+            .ok_or_else(|| {
+                DeviceError::new(
+                    "DataObjectFailed",
+                    "No free data descriptor slot (C9xx)".to_string(),
+                    "Delete an unused data object first.",
+                )
+            })?;
+        let fid = [data_prefix, data_id];
+        let desc_fid = [DCOD_PREFIX, desc_id];
+        let cleanup = |card: &pcsc::Card| {
+            let _ = delete_fid_auth(card, desc_fid[0], desc_fid[1]);
+            let _ = delete_fid_auth(card, fid[0], fid[1]);
+        };
+        if let Err(e) = write_data_chunks(card, fid[0], fid[1], &data_bytes) {
+            cleanup(card);
+            return Err(e);
+        }
+        let descriptor = build_dcod(&label, &application, fid, protected);
+        if let Err(e) = write_data_chunks(card, desc_fid[0], desc_fid[1], &descriptor) {
+            cleanup(card);
+            return Err(e);
+        }
+        // Read back both and verify.
+        let read_data = read_data_file_auth(card, fid[0], fid[1]);
+        let read_desc = read_file_full(card, desc_fid[0], desc_fid[1]);
+        let ok = match (read_data, read_desc) {
+            (Ok(Some(d)), Ok(Some(r))) => {
+                d == data_bytes
+                    && parse_dcod(&r).is_some_and(|p| {
+                        p.label == label && p.fid == fid && p.protected == protected && p.application == application
+                    })
+            }
+            _ => false,
+        };
+        if !ok {
+            cleanup(card);
+            return Err(DeviceError::new(
+                "DataObjectFailed",
+                "Data object read-back verification failed; created files removed".to_string(),
+                "Retry; if persistent, capture the trace for a bug report.",
+            ));
+        }
+        Ok(DataObjectEntry {
+            descriptor_fid: format!("{:02X}{:02X}", desc_fid[0], desc_fid[1]),
+            data_fid: format!("{:02X}{:02X}", fid[0], fid[1]),
+            label,
+            application,
+            protected,
+            size: Some(data_bytes.len()),
+        })
+    })
+}
+
+/// Export (read) a data object via its DCOD descriptor. Protected objects
+/// require User-PIN (frontend prompts on DataAuth/6982).
+#[tauri::command]
+pub fn export_data_object(reader: String, descriptor_fid_hex: String, pin: Option<String>) -> Result<DataObjectExport, DeviceError> {
+    let (dhi, dlo) = parse_fid_hex(&descriptor_fid_hex)?;
+    if dhi != DCOD_PREFIX {
+        return Err(DeviceError::new(
+            "BadFid",
+            "Data object descriptor FID must start with C9".to_string(),
+            "Pick a data object from the list.",
+        ));
+    }
+    with_card(&reader, |card| {
+        select_hsm(card)?;
+        if let Some(ref p) = pin {
+            verify_pin(card, p)?;
+        }
+        let raw = read_file_full(card, DCOD_PREFIX, dlo)?.ok_or_else(|| {
+            DeviceError::new("NotFound", format!("Data object descriptor C9{dlo:02X} not found"), "Reload the list.")
+        })?;
+        let desc = parse_dcod(&raw).ok_or_else(|| {
+            DeviceError::new(
+                "DataObjectFailed",
+                format!("Data object descriptor C9{dlo:02X} could not be parsed"),
+                "Reload the list; capture the trace if persistent.",
+            )
+        })?;
+        let data = read_data_file_auth(card, desc.fid[0], desc.fid[1])?.ok_or_else(|| {
+            DeviceError::new(
+                "NotFound",
+                format!("Data file {:02X}{:02X} not found", desc.fid[0], desc.fid[1]),
+                "Reload the list.",
+            )
+        })?;
+        Ok(DataObjectExport {
+            descriptor_fid: format!("{DCOD_PREFIX:02X}{dlo:02X}"),
+            data_fid: format!("{:02X}{:02X}", desc.fid[0], desc.fid[1]),
+            label: desc.label,
+            application: desc.application,
+            protected: desc.protected,
+            data_hex: hex::encode(&data).to_uppercase(),
+        })
+    })
+}
+
+/// Delete a data object (data file + descriptor). Requires User-PIN.
+#[tauri::command]
+pub fn delete_data_object(
+    reader: String,
+    descriptor_fid_hex: String,
+    data_fid_hex: String,
+    pin: Option<String>,
+) -> Result<String, DeviceError> {
+    let (dhi, dlo) = parse_fid_hex(&descriptor_fid_hex)?;
+    let (fhi, flo) = parse_fid_hex(&data_fid_hex)?;
+    if dhi != DCOD_PREFIX || (fhi != DATA_PUB_PREFIX && fhi != DATA_PROT_PREFIX) {
+        return Err(DeviceError::new(
+            "BadFid",
+            "Expected descriptor C9xx and data file CDxx/CFxx".to_string(),
+            "Pick a data object from the list.",
+        ));
+    }
+    with_card(&reader, |card| {
+        select_hsm(card)?;
+        if let Some(ref p) = pin {
+            verify_pin(card, p)?;
+        }
+        let mut deleted = Vec::new();
+        let mut missing = Vec::new();
+        // Data first, then descriptor; both require authenticated session.
+        for (hi, lo) in [(fhi, flo), (dhi, dlo)] {
+            match delete_fid_auth(card, hi, lo)? {
+                true => deleted.push(format!("{hi:02X}{lo:02X}")),
+                false => missing.push(format!("{hi:02X}{lo:02X}")),
+            }
+        }
+        Ok(format!(
+            "Data object deleted (deleted: {}; missing: {}).",
+            if deleted.is_empty() { "none".to_string() } else { deleted.join(", ") },
+            if missing.is_empty() { "none".to_string() } else { missing.join(", ") }
+        ))
     })
 }

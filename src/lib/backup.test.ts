@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isBundle, normalizeShare, type BackupBundle } from "./backup";
+import { isBundle, looksLikePbeHex, normalizeShare, type BackupBundle } from "./backup";
 
 function validBundle(): BackupBundle {
   return {
@@ -18,6 +18,14 @@ describe("isBundle", () => {
     const b = validBundle();
     const back: unknown = JSON.parse(JSON.stringify(b));
     expect(isBundle(back)).toBe(true);
+  });
+
+  it("keeps the optional per-key keyDomain field through JSON", () => {
+    const b = validBundle();
+    b.keys[0].keyDomain = 1;
+    const back: unknown = JSON.parse(JSON.stringify(b));
+    expect(isBundle(back)).toBe(true);
+    expect((back as BackupBundle).keys[0].keyDomain).toBe(1);
   });
 
   it("rejects wrong app, format, and missing keys", () => {
@@ -53,5 +61,21 @@ describe("normalizeShare", () => {
     expect(normalizeShare("ab".repeat(31))).toBeNull();
     expect(normalizeShare("ab".repeat(33))).toBeNull();
     expect(normalizeShare("zz".repeat(32))).toBeNull();
+  });
+});
+
+describe("looksLikePbeHex", () => {
+  it("detects 128-hex OpenSC .pbe dumps (Salted__ prefix)", () => {
+    const pbe = `53616c7465645f5f${"ab".repeat(56)}`;
+    expect(looksLikePbeHex(pbe)).toBe(true);
+    expect(looksLikePbeHex(`  ${pbe.slice(0, 64)}\n${pbe.slice(64)}  `)).toBe(true);
+    expect(looksLikePbeHex(pbe.toUpperCase())).toBe(true);
+  });
+
+  it("does not match raw shares or other input", () => {
+    expect(looksLikePbeHex("ab".repeat(32))).toBe(false); // raw 64-hex share
+    expect(looksLikePbeHex(`53616c7465645f5f${"ab".repeat(48)}`)).toBe(false);
+    expect(looksLikePbeHex(`53616c7465645f5f${"zz".repeat(56)}`)).toBe(false);
+    expect(looksLikePbeHex("")).toBe(false);
   });
 });
