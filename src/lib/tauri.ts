@@ -99,6 +99,21 @@ export interface KeyEntry {
   raw_hex: string;
 }
 
+export interface OpenscExportResult {
+  file_bytes: number[];
+  label: string | null;
+  prkd_included: boolean;
+  cert_included: boolean;
+}
+
+export interface OpenscWrappedInfo {
+  key_blob_hex: string;
+  label: string | null;
+  has_cert: boolean;
+  cert_kind: string | null;
+  x509_cert_der: number[] | null;
+}
+
 export interface GenResult {
   id: number;
   kind: string;
@@ -243,9 +258,11 @@ export const tauriApi = {
     call<string>("change_pin", { reader, pinRef, oldPin, newPin }),
   unblockPin: (reader: string, sopin: string, newPin: string) =>
     call<string>("unblock_pin", { reader, sopin, newPin }),
-  dkekStatus: (reader: string, domain: number) =>
-    call<DkekStatus>("dkek_status", { reader, domain }),
+  dkekStatus: (reader: string, domain: number, pin?: string | null) =>
+    call<DkekStatus>("dkek_status", { reader, domain, pin: pin ?? null }),
   listKeyDomains: (reader: string) => call<KeyDomainInfo[]>("list_key_domains", { reader }),
+  listKeyDomainsAuth: (reader: string, pin?: string | null) =>
+    call<KeyDomainInfo[]>("list_key_domains_auth", { reader, pin: pin ?? null }),
   dkekImportShare: (reader: string, domain: number, shareHex: string, pin?: string | null) =>
     call<DkekStatus>("dkek_import_share", { reader, domain, shareHex, pin: pin ?? null }),
   importDkekShareFile: (
@@ -270,6 +287,10 @@ export const tauriApi = {
     call<string>("dkek_delete_domain", { reader, domain, pin: pin ?? null }),
   wrapKey: (reader: string, id: number, pin?: string | null) =>
     call<string>("wrap_key", { reader, id, pin: pin ?? null }),
+  wrapKeyOpensc: (reader: string, id: number, pin?: string | null) =>
+    call<OpenscExportResult>("wrap_key_opensc", { reader, id, pin: pin ?? null }),
+  parseOpenscWrappedKey: (fileBytes: number[]) =>
+    call<OpenscWrappedInfo>("parse_opensc_wrapped_key", { fileBytes }),
   unwrapKey: (reader: string, id: number, blobHex: string, pin?: string | null) =>
     call<string>("unwrap_key", { reader, id, blobHex, pin: pin ?? null }),
   initDevice: (

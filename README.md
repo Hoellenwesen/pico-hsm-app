@@ -25,10 +25,11 @@ HSM-only scope (no FIDO/OpenPGP). Windows-first, Linux-capable.
 - **Initialization** — User-PIN/SO-PIN setup, retry limit, DKEK options
   (single-domain shares, random, or up to 16 key-domain slots), wipe-aware
   confirm; init-state detection (`NotInitialized` probe).
-- **Backup & Restore** — DKEK key domains (XOR N-of-N shares, KCV proof,
+- **Backup & Restore** - DKEK key domains (XOR N-of-N shares, KCV proof,
   generate-once UI, OpenSC `.pbe` share-file import, per-domain clear/delete),
-  key wrap/unwrap, versioned JSON bundles, safe restore (occupied IDs skipped,
-  never overwritten).
+  key wrap/unwrap, versioned JSON bundles, OpenSC wrapped-key `.bin`
+  import/export, label restore and stale-record cleanup, safe restore
+  (occupied IDs skipped, never overwritten).
 - **Diagnostics** — secret-free diagnostics JSON export/copy (app/device
   snapshot + audit journal; no PINs or raw APDU payloads).
 - **Firmware** — BOOTSEL UF2 flashing with validation, family/MCU guards,

@@ -90,7 +90,7 @@ fn hw_probe_readonly() {
         Err(e) => println!("version error: {} / {}", e.code, e.message),
     }
     for domain in 0u8..16 {
-        match crate::device::dkek_status(reader.clone(), domain) {
+        match crate::device::dkek_status(reader.clone(), domain, None) {
             Ok(s) => println!(
                 "dkek domain {domain}: total={} remaining={} kcv={} xkek={}",
                 s.total, s.remaining, s.kcv_hex, s.has_xkek
@@ -115,7 +115,7 @@ fn hw_import_opensc_pbe_on_complete_domain_is_rejected_noop() {
         return;
     }
     let reader = reader();
-    let before = crate::device::dkek_status(reader.clone(), 0).expect("dkek_status before");
+    let before = crate::device::dkek_status(reader.clone(), 0, None).expect("dkek_status before");
     println!(
         "domain 0 before: total={} remaining={} kcv={} xkek={}",
         before.total, before.remaining, before.kcv_hex, before.has_xkek
@@ -140,7 +140,7 @@ fn hw_import_opensc_pbe_on_complete_domain_is_rejected_noop() {
         }
     }
 
-    let after = crate::device::dkek_status(reader.clone(), 0).expect("dkek_status after");
+    let after = crate::device::dkek_status(reader.clone(), 0, None).expect("dkek_status after");
     println!(
         "domain 0 after:  total={} remaining={} kcv={} xkek={}",
         after.total, after.remaining, after.kcv_hex, after.has_xkek
@@ -190,7 +190,7 @@ fn hw_issue7_reset_init_and_import_two_opensc_pbe_shares() {
         "device before reset: {} {} fw {}",
         platform.platform, platform.product, version.display
     );
-    match crate::device::dkek_status(reader.clone(), 0) {
+    match crate::device::dkek_status(reader.clone(), 0, None) {
         Ok(s) => println!(
             "domain 0 before reset: total={} remaining={} kcv={} xkek={}",
             s.total, s.remaining, s.kcv_hex, s.has_xkek
@@ -211,7 +211,7 @@ fn hw_issue7_reset_init_and_import_two_opensc_pbe_shares() {
     .expect("INITIALIZE failed — stopping without retry");
     println!("INITIALIZE (DKEK slots=2): {init_msg}");
 
-    let after_init = crate::device::dkek_status(reader.clone(), 0).expect("status after init");
+    let after_init = crate::device::dkek_status(reader.clone(), 0, None).expect("status after init");
     println!(
         "domain 0 after init: total={} remaining={} kcv={} xkek={}",
         after_init.total, after_init.remaining, after_init.kcv_hex, after_init.has_xkek
@@ -258,7 +258,7 @@ fn hw_issue7_reset_init_and_import_two_opensc_pbe_shares() {
     println!("bad-file rejection: {} / {}", err.code, err.message);
     assert_eq!(err.code, "BadShareFile");
 
-    let still = crate::device::dkek_status(reader.clone(), 0).expect("status after negatives");
+    let still = crate::device::dkek_status(reader.clone(), 0, None).expect("status after negatives");
     assert_eq!((still.total, still.remaining), (2, 2));
 
     // DKEK write operation #1 (approved): first synthetic share.
@@ -275,7 +275,7 @@ fn hw_issue7_reset_init_and_import_two_opensc_pbe_shares() {
         res1.total, res1.remaining, res1.kcv_hex
     );
     assert_eq!((res1.total, res1.remaining), (2, 1));
-    let check1 = crate::device::dkek_status(reader.clone(), 0).expect("status after share 1");
+    let check1 = crate::device::dkek_status(reader.clone(), 0, None).expect("status after share 1");
     assert_eq!((check1.total, check1.remaining), (2, 1));
 
     // DKEK write operation #2 (approved): second/final synthetic share.
@@ -302,7 +302,7 @@ fn hw_issue7_reset_init_and_import_two_opensc_pbe_shares() {
     println!("expected KCV from XOR(share1, share2): {expected_kcv}");
     assert_eq!(res2.kcv_hex, expected_kcv, "device KCV must match independent XOR/SHA-256");
 
-    let final_status = crate::device::dkek_status(reader.clone(), 0).expect("status after share 2");
+    let final_status = crate::device::dkek_status(reader.clone(), 0, None).expect("status after share 2");
     println!(
         "domain 0 final readback: total={} remaining={} kcv={} xkek={}",
         final_status.total, final_status.remaining, final_status.kcv_hex, final_status.has_xkek
@@ -349,7 +349,7 @@ fn hw_issue8_wrap_domain_matrix() {
         "device: {} {} fw {}",
         platform.platform, platform.product, version.display
     );
-    match crate::device::dkek_status(reader.clone(), 0) {
+    match crate::device::dkek_status(reader.clone(), 0, None) {
         Ok(s) => println!(
             "domain 0 before reset: total={} remaining={} kcv={}",
             s.total, s.remaining, s.kcv_hex
@@ -370,7 +370,7 @@ fn hw_issue8_wrap_domain_matrix() {
     .expect("INITIALIZE failed — stopping without retry");
     println!("INITIALIZE (DKEK slots=1): {init_msg}");
 
-    let s0 = crate::device::dkek_status(reader.clone(), 0).expect("status after init");
+    let s0 = crate::device::dkek_status(reader.clone(), 0, None).expect("status after init");
     println!(
         "domain 0 after init: total={} remaining={} kcv={}",
         s0.total, s0.remaining, s0.kcv_hex
@@ -446,7 +446,7 @@ fn hw_issue8_wrap_domain_matrix() {
         "RSA-2048 custom [0x33,0x43,0x22,0x23,0x92,0x93], counter=1",
     );
 
-    let final_status = crate::device::dkek_status(reader.clone(), 0).expect("status final");
+    let final_status = crate::device::dkek_status(reader.clone(), 0, None).expect("status final");
     println!(
         "domain 0 final: total={} remaining={} kcv={}",
         final_status.total, final_status.remaining, final_status.kcv_hex
@@ -855,7 +855,7 @@ fn hw_key_domains_lifecycle_automation() {
             assert_eq!(e.code, "DomainInUse");
         }
     }
-    let after_refuse = crate::device::dkek_status(reader.clone(), 0).expect("domain 0 status");
+    let after_refuse = crate::device::dkek_status(reader.clone(), 0, None).expect("domain 0 status");
     assert_eq!((after_refuse.total, after_refuse.remaining), (1, 0));
 
     // Delete empty domain 1 -> success; slot becomes unconfigured.
@@ -1147,8 +1147,14 @@ fn run_opensc(tool: &str, args: &[String], redact: &[&str]) -> (bool, String) {
         .args(args)
         .output()
         .unwrap_or_else(|e| panic!("failed to launch {tool}: {e}"));
+    let code = out
+        .status
+        .code()
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "terminated".to_string());
     let mut text = format!(
-        "stdout: {}\nstderr: {}",
+        "exit={}\nstdout: {}\nstderr: {}",
+        code,
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -1369,4 +1375,156 @@ fn hw_opensc_interop_automation() {
     let list3 = crate::device::list_data_objects(reader.clone()).expect("list after delete");
     assert!(list3.is_empty());
     println!("OpenSC interop automation: OK (no PINs or DKEK shares printed)");
+}
+
+/// APPROVED OpenSC wrapped-key `.bin` interop + label restore automation
+/// (issue #9):
+/// 1. INITIALIZE slots=1, import synthetic share 0x11x32;
+/// 2. generate EC P-256 key (ID 1) with label + WRAP purpose; export via
+///    app `wrap_key_opensc` (app.bin) and via OpenSC `sc-hsm-tool
+///    --wrap-key` (opensc.bin); parse app.bin with app preview;
+/// 3. wipe/re-INITIALIZE slots=1 with same share; OpenSC `sc-hsm-tool
+///    --unwrap-key app.bin --key-reference 1` restores it; app verifies
+///    label on C401;
+/// 4. wipe/re-INITIALIZE slots=1 with same share; app parses opensc.bin,
+///    unwraps blob as ID 1, applies embedded label via `set_label`;
+///    app verifies label on C401.
+///
+/// Side effects: three INITIALIZE wipes, three share imports, one EC keygen,
+/// two wraps (app + OpenSC), one OpenSC unwrap, one app unwrap, one label
+/// write. Synthetic PINs/blobs are never printed; temp `.bin` files are only
+/// in the OS temp dir. OpenSC CLI non-zero exit after its success output is
+/// logged and followed by app-side verification (not masked).
+#[test]
+#[ignore = "hardware: APPROVED OpenSC .bin interop + label restore test (3 INITIALIZE + 3 share imports + 1 keygen + 1 app wrap + 1 OpenSC wrap + 1 OpenSC unwrap + 1 app unwrap + 1 label); set PICO_HSM_HW_TEST=1"]
+fn hw_opensc_wrap_and_label_restore_automation() {
+    if !hw_enabled() {
+        eprintln!("PICO_HSM_HW_TEST=1 not set; skipping hardware test");
+        return;
+    }
+    let reader = reader();
+    let share = hex::encode([0x11u8; 32]);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("picohsm-opensc-wrap-{stamp}"));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let app_bin = dir.join("app-export.bin");
+    let opensc_bin = dir.join("opensc-export.bin");
+    let expected_label = "opensc-label-test";
+
+    // Phase 1: initialize, complete DKEK, generate key, export both formats.
+    let (pin1, so1) = synthetic_test_pins();
+    crate::device::init_device(reader.clone(), pin1.clone(), so1, 3, Some(1), false, None)
+        .expect("phase 1 INITIALIZE failed");
+    crate::device::dkek_import_share(reader.clone(), 0, share.clone(), Some(pin1.clone()))
+        .expect("phase 1 share import failed");
+    let key = crate::device::gen_ec(
+        reader.clone(),
+        "secp256r1".to_string(),
+        Some(expected_label.to_string()),
+        Some(pin1.clone()),
+        None,
+        Some(vec![0x73, 0x92, 0x93]),
+        None,
+    )
+    .expect("EC keygen failed");
+    assert_eq!(key.id, 1);
+    let exported = crate::device::wrap_key_opensc(reader.clone(), key.id, Some(pin1.clone()))
+        .expect("wrap_key_opensc failed");
+    println!(
+        "app OpenSC .bin export: {} bytes, label={:?}, prkd={}, cert={}",
+        exported.file_bytes.len(),
+        exported.label,
+        exported.prkd_included,
+        exported.cert_included
+    );
+    assert!(exported.prkd_included);
+    assert_eq!(exported.label.as_deref(), Some(expected_label));
+    let info = crate::device::parse_opensc_wrapped_key(exported.file_bytes.clone())
+        .expect("parse_opensc_wrapped_key failed");
+    assert_eq!(info.label.as_deref(), Some(expected_label));
+    assert!(!info.key_blob_hex.is_empty());
+    let raw = crate::opensc_wrap::decode_opensc_wrapped(&exported.file_bytes).expect("DER decode");
+    assert_eq!(info.key_blob_hex, hex::encode(&raw.key_blob).to_uppercase());
+    std::fs::write(&app_bin, &exported.file_bytes).expect("write app-export.bin");
+
+    let (ok, out) = run_opensc(
+        "sc-hsm-tool",
+        &[
+            "--wrap-key".to_string(),
+            opensc_bin.to_string_lossy().to_string(),
+            "--key-reference".to_string(),
+            "1".to_string(),
+            "--pin".to_string(),
+            pin1.clone(),
+        ],
+        &[&pin1],
+    );
+    let opensc_bytes = std::fs::read(&opensc_bin).unwrap_or_default();
+    if !ok && opensc_bytes.is_empty() {
+        panic!("OpenSC sc-hsm-tool --wrap-key failed: {out}");
+    }
+    if !ok {
+        println!("OpenSC sc-hsm-tool --wrap-key returned non-zero exit despite producing output; continuing: {out}");
+    } else {
+        println!("OpenSC sc-hsm-tool --wrap-key: OK ({} bytes)", opensc_bytes.len());
+    }
+    assert!(!opensc_bytes.is_empty());
+
+    // Phase 2: OpenSC unwraps the app-exported .bin after wipe.
+    let (pin2, so2) = synthetic_test_pins();
+    crate::device::init_device(reader.clone(), pin2.clone(), so2, 3, Some(1), false, None)
+        .expect("phase 2 INITIALIZE failed");
+    crate::device::dkek_import_share(reader.clone(), 0, share.clone(), Some(pin2.clone()))
+        .expect("phase 2 share import failed");
+    let (ok, out) = run_opensc(
+        "sc-hsm-tool",
+        &[
+            "--unwrap-key".to_string(),
+            app_bin.to_string_lossy().to_string(),
+            "--key-reference".to_string(),
+            "1".to_string(),
+            "--pin".to_string(),
+            pin2.clone(),
+        ],
+        &[&pin2],
+    );
+    if !ok && !out.contains("Key successfully imported") {
+        panic!("OpenSC sc-hsm-tool --unwrap-key of app .bin failed: {out}");
+    }
+    if !ok {
+        println!("OpenSC sc-hsm-tool --unwrap-key returned non-zero exit despite 'Key successfully imported'; verifying device state: {out}");
+    } else {
+        println!("OpenSC sc-hsm-tool --unwrap-key app-export.bin: OK");
+    }
+    let keys2 = crate::device::list_keys(reader.clone()).expect("list_keys phase 2");
+    let c4_2 = keys2.iter().find(|e| e.fid == "C401").expect("C401 present after OpenSC unwrap");
+    println!("phase 2 OpenSC unwrap C401 label={:?}", c4_2.label);
+    assert_eq!(c4_2.label.as_deref(), Some(expected_label));
+
+    // Phase 3: app imports the OpenSC-exported .bin and applies its label.
+    let (pin3, so3) = synthetic_test_pins();
+    crate::device::init_device(reader.clone(), pin3.clone(), so3, 3, Some(1), false, None)
+        .expect("phase 3 INITIALIZE failed");
+    crate::device::dkek_import_share(reader.clone(), 0, share, Some(pin3.clone()))
+        .expect("phase 3 share import failed");
+    let info_os = crate::device::parse_opensc_wrapped_key(opensc_bytes)
+        .expect("parse OpenSC-exported .bin failed");
+    println!(
+        "parsed OpenSC .bin: label={:?}, cert={:?}, has_cert={}",
+        info_os.label, info_os.cert_kind, info_os.has_cert
+    );
+    assert_eq!(info_os.label.as_deref(), Some(expected_label));
+    crate::device::unwrap_key(reader.clone(), 1, info_os.key_blob_hex, Some(pin3.clone()))
+        .expect("unwrap_key of OpenSC .bin failed");
+    let label = info_os.label.clone().expect("label present");
+    crate::device::set_label(reader.clone(), "C401".to_string(), label.clone(), Some(pin3.clone()))
+        .expect("set_label after OpenSC restore failed");
+    let keys3 = crate::device::list_keys(reader.clone()).expect("list_keys phase 3");
+    let c4_3 = keys3.iter().find(|e| e.fid == "C401").expect("C401 present after app import");
+    println!("phase 3 app import C401 label={:?}", c4_3.label);
+    assert_eq!(c4_3.label.as_deref(), Some(label.as_str()));
+    println!("OpenSC .bin interop + label restore automation: OK (no PINs or blobs printed)");
 }

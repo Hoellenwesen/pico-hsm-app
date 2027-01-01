@@ -9,6 +9,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../co
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { NA } from "../components/ui/NA";
 import { Switch } from "../components/ui/Switch";
+import { clearGenRecords } from "../lib/genRecords";
 import { useLang } from "../lib/i18n/LangContext";
 import type { DeviceError } from "../lib/tauri";
 import type { DeviceState } from "../hooks/useDevice";
@@ -139,6 +140,7 @@ function InitializationCard({ device }: { device: DeviceState }) {
         false,
         dkek === "domains" ? domainSlots : null,
       );
+      clearGenRecords(device.device.serial);
       toast.success(t("dev.initialized"), {
         description:
           dkek === "slots"

@@ -8,7 +8,7 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { NA } from "../components/ui/NA";
 import { ModalCancel, ModalShell } from "../components/ui/ModalShell";
 import { useLang } from "../lib/i18n/LangContext";
-import { deleteGenRecord, loadGenRecord, patchGenRecord, saveGenRecord } from "../lib/genRecords";
+import { deleteGenRecord, loadGenRecord, patchGenRecord, pruneGenRecords, saveGenRecord, syncGenRecordLabels } from "../lib/genRecords";
 import { keyDomainIncomplete, keyDomainStatus } from "../lib/keyDomains";
 import { tauriApi, type DeviceError, type KeyDomainInfo, type KeyEntry } from "../lib/tauri";
 import type { DeviceState } from "../hooks/useDevice";
@@ -978,6 +978,7 @@ export function Keys({ device }: { device: DeviceState }) {
   const [busy, setBusy] = useState(false);
   const reader = device.live.reader;
 
+  const serial = device.device.serial;
   const load = useCallback(async () => {
     if (!reader) {
       setEntries(null);
@@ -986,7 +987,17 @@ export function Keys({ device }: { device: DeviceState }) {
     }
     setBusy(true);
     try {
-      setEntries(await tauriApi.keys(reader));
+      const next = await tauriApi.keys(reader);
+      setEntries(next);
+      pruneGenRecords(
+        serial,
+        next.filter((e) => e.fid.startsWith("CC")).map((e) => e.id),
+      );
+      const deviceLabels = new Map<number, string | null>();
+      for (const e of next) {
+        if (e.fid.startsWith("C4")) deviceLabels.set(e.id, e.label);
+      }
+      syncGenRecordLabels(serial, deviceLabels);
       setError(null);
     } catch (e) {
       const text = terr(e as DeviceError);
@@ -995,7 +1006,7 @@ export function Keys({ device }: { device: DeviceState }) {
     } finally {
       setBusy(false);
     }
-  }, [reader, terr]);
+  }, [reader, serial, terr]);
 
   useEffect(() => {
     void load();

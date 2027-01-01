@@ -2,6 +2,7 @@
 mod device;
 mod dkek_share;
 mod firmware;
+mod opensc_wrap;
 #[cfg(test)]
 mod hw_tests;
 
@@ -22,12 +23,15 @@ pub fn run() {
             device::init_device,
             device::dkek_status,
             device::list_key_domains,
+            device::list_key_domains_auth,
             device::dkek_import_share,
             device::import_dkek_share_file,
             device::dkek_setup_domain,
             device::dkek_clear_domain,
             device::dkek_delete_domain,
             device::wrap_key,
+            device::wrap_key_opensc,
+            device::parse_opensc_wrapped_key,
             device::unwrap_key,
             device::get_version,
             device::get_pin_retries,

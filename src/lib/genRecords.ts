@@ -75,3 +75,66 @@ export function deleteGenRecord(serial: string | null, id: number): void {
     // ignore
   }
 }
+
+/** Remove records for this device serial whose key IDs no longer exist. */
+export function pruneGenRecords(serial: string | null, existingIds: Iterable<number>): void {
+  if (!serial) return;
+  const keep = new Set(existingIds);
+  const prefix = `${PREFIX}${serial}.`;
+  try {
+    const stale: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k || !k.startsWith(prefix)) continue;
+      const id = Number(k.slice(prefix.length));
+      if (!Number.isInteger(id) || !keep.has(id)) stale.push(k);
+    }
+    for (const k of stale) localStorage.removeItem(k);
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Reconcile stored record labels with the authoritative device PRKD labels.
+ * Handles keys renamed externally (OpenSC) and restored keys whose old local
+ * record had a different label.
+ */
+export function syncGenRecordLabels(serial: string | null, labels: Map<number, string | null>): void {
+  if (!serial || labels.size === 0) return;
+  const prefix = `${PREFIX}${serial}.`;
+  try {
+    const updates: [number, string | null][] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k || !k.startsWith(prefix)) continue;
+      const id = Number(k.slice(prefix.length));
+      if (!labels.has(id)) continue;
+      updates.push([id, labels.get(id) ?? null]);
+    }
+    for (const [id, label] of updates) {
+      const current = loadGenRecord(serial, id);
+      if (current && current.label !== label) {
+        patchGenRecord(serial, id, { label });
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+/** Remove every stored generation record for one device serial (e.g. after INITIALIZE wipe). */
+export function clearGenRecords(serial: string | null): void {
+  if (!serial) return;
+  const prefix = `${PREFIX}${serial}.`;
+  try {
+    const stale: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(prefix)) stale.push(k);
+    }
+    for (const k of stale) localStorage.removeItem(k);
+  } catch {
+    // ignore
+  }
+}

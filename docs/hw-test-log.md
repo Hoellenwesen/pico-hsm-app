@@ -353,3 +353,68 @@ Synthetic `.pbe` file and read/copy files remain only in the temp dirs
 (`picohsm-opensc-interop-1798674153`, `picohsm-opensc-interop-1798674363`).
 Not covered: threshold-password `.pbe` shares (multi-share), manual GUI
 click-through of the new controls, and real AES wrap button-press flow.
+
+## 2027-01-01 — issue #9 OpenSC wrapped-key `.bin` interop + labels (first attempt)
+
+User explicitly approved running `hw_tests::hw_opensc_wrap_and_label_restore_automation`
+once (3 INITIALIZE wipes, 3 synthetic share imports, 1 EC keygen, app
+OpenSC `.bin` export, OpenSC `sc-hsm-tool --wrap-key`, OpenSC `--unwrap-key`,
+app `.bin` import/unwrap/label).
+
+Attempt stopped in phase 2 because the test harness treated OpenSC's
+non-zero process exit status as failure:
+
+- Phase 1: INITIALIZE slots=1 + share `0x11`×32 import OK; EC P-256 key ID 1
+  with label `opensc-label-test` and WRAP purpose generated. App
+  `wrap_key_opensc` produced 874 bytes with PRKD + certificate and label
+  `opensc-label-test`; app preview parsed the same blob. OpenSC
+  `sc-hsm-tool --wrap-key` also succeeded (874 bytes; temp files in
+  `picohsm-opensc-wrap-1798835522`).
+- Phase 2: INITIALIZE wipe + same share import OK; OpenSC
+  `sc-hsm-tool --unwrap-key app-export.bin --key-reference 1 --pin …`
+  printed:
+  - `Wrapped key contains: Key blob / Private Key Description (PRKD) / Certificate`
+  - `Key successfully imported`
+  but the process exit status was non-zero (exact code not captured by the
+  first harness version), so the test panicked before the app-side C401
+  check. No recovery or retry was attempted.
+
+Device state at stop: initialized with DKEK slots=1 complete (synthetic share
+`0x11`×32 imported via app), key ID 1 restored by OpenSC according to its
+output but not yet verified via app; runtime synthetic PINs not recorded.
+
+Test harness updated afterwards: `run_opensc` now records the exit code, and
+the OpenSC unwrap/wrap steps log a non-zero exit with success output and
+continue to app-side verification instead of masking or prematurely failing.
+Rerun requires new explicit approval.
+
+Rerun with new user approval (2027-01-01):
+`hw_tests::hw_opensc_wrap_and_label_restore_automation` — **passed** (20.14 s).
+
+Observed results:
+
+- Phase 1: INITIALIZE slots=1 + synthetic share `0x11`×32 imported; EC P-256
+  key ID 1 generated (label `opensc-label-test`, WRAP purpose). App
+  `wrap_key_opensc` produced 874 bytes with PRKD + certificate and label
+  `opensc-label-test`; app preview parsed it; OpenSC `sc-hsm-tool --wrap-key`
+  succeeded (874 bytes).
+- Phase 2: INITIALIZE wipe + same share import; OpenSC
+  `--unwrap-key app-export.bin --key-reference 1` printed `Key successfully
+  imported` (and listed Key blob / PRKD / Certificate) but the OpenSC CLI
+  returned **exit=1** after its success output. App-side verification:
+  `list_keys` shows `C401` with label `opensc-label-test` — app export is
+  readable by OpenSC and the label survives.
+- Phase 3: INITIALIZE wipe + same share import; app parsed OpenSC's `.bin`
+  (label `opensc-label-test`, certificate `cvc`, has_cert=true), unwrapped
+  the key blob as ID 1 and applied the embedded label; `list_keys` verified
+  `C401` label `opensc-label-test` — OpenSC wrap is readable/restorable by
+  the app.
+
+Final device state: initialized with DKEK slots=1 complete (synthetic share
+`0x11`×32), EC P-256 test key ID 1 labeled `opensc-label-test`, no other
+test keys or data objects; runtime synthetic PINs not recorded. Synthetic
+`.bin` files remain in temp dir `picohsm-opensc-wrap-1798835607`.
+Not covered: manual GUI click-through of the new .bin/label controls, JSON
+restore label UI flow (backend `set_label` + genRecord logic covered by unit
+tests and this label write), and X.509 certificate embedded in an OpenSC
+`.bin` (OpenSC-generated .bin here carried a CVC certificate).

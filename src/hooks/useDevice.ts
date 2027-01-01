@@ -592,10 +592,16 @@ export function useDevice() {
       throw e;
     }
   }
-  /** Read a DKEK key-domain status (no auth needed). */
+  /** Read a DKEK key-domain status; with an unlocked session the KCV is real. */
   async function dkekStatus(domain: number): Promise<import("../lib/tauri").DkekStatus> {
     if (!live.reader) throw new Error("No device connected.");
-    return tauriApi.dkekStatus(live.reader, domain);
+    return tauriApi.dkekStatus(live.reader, domain, sessionPin);
+  }
+
+  /** Read all key-domain slots with real KCVs when the session is unlocked. */
+  async function listKeyDomainsAuth(): Promise<import("../lib/tauri").KeyDomainInfo[]> {
+    if (!live.reader) throw new Error("No device connected.");
+    return tauriApi.listKeyDomainsAuth(live.reader, sessionPin);
   }
 
   /** Import one DKEK share with session PIN (finalize needs login). */
@@ -686,6 +692,20 @@ export function useDevice() {
       return blob;
     } catch (e) {
       audit("key.wrap", `ID ${id}`, "error", (e as DeviceError)?.code);
+      if ((e as DeviceError)?.auth_required) requestPin();
+      throw e;
+    }
+  }
+
+  /** Wrap one key as an OpenSC-compatible `.bin` file (auth required). */
+  async function wrapKeyOpensc(id: number): Promise<import("../lib/tauri").OpenscExportResult> {
+    if (!live.reader) throw new Error("No device connected.");
+    try {
+      const res = await tauriApi.wrapKeyOpensc(live.reader, id, sessionPin);
+      audit("key.wrap-opensc", `ID ${id} (${res.file_bytes.length} bytes)`, "ok");
+      return res;
+    } catch (e) {
+      audit("key.wrap-opensc", `ID ${id}`, "error", (e as DeviceError)?.code);
       if ((e as DeviceError)?.auth_required) requestPin();
       throw e;
     }
@@ -800,12 +820,14 @@ export function useDevice() {
     logout,
     initializeDevice,
     dkekStatus,
+    listKeyDomainsAuth,
     dkekImportShare,
     importDkekShareFile,
     dkekSetupDomain,
     clearDkekDomain,
     deleteDkekDomain,
     wrapKey,
+    wrapKeyOpensc,
     unwrapKey,
     unlocked: sessionPin !== null,
     pinRequired,

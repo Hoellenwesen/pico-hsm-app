@@ -914,6 +914,18 @@ fn parse_dkek_status(domain: u8, data_hex: &str) -> Result<DkekStatus, DeviceErr
     })
 }
 
+/// Read-only status normalization: an unconfigured slot that still has XKEK
+/// material returns SW=9000 with total=0xFF/remaining=0 and a zero KCV from
+/// the firmware. Treat it as "no DKEK" instead of a 255-share complete domain.
+fn normalize_read_dkek_status(mut st: DkekStatus) -> DkekStatus {
+    if st.total == 0xFF {
+        st.total = 0;
+        st.remaining = 0;
+        st.kcv_hex = String::new();
+    }
+    st
+}
+
 fn map_key_domain_sw(rsp: &TransmitResult, what: &str) -> Result<(), DeviceError> {
     if rsp.sw_hex == "9000" {
         return Ok(());
@@ -945,9 +957,12 @@ fn map_key_domain_sw(rsp: &TransmitResult, what: &str) -> Result<(), DeviceError
     ))
 }
 
-/// Read a DKEK key-domain status (`00 52 00 <domain>`, no data, no auth).
+/// Read a DKEK key-domain status (`00 52 00 <domain>`, no data).
+/// Without `pin` the firmware returns KCV as zeros (the DKEK is encrypted
+/// under the session PIN/MKEK); with a valid User-PIN the response carries
+/// the real KCV. Share counts/progress are readable without login.
 #[tauri::command]
-pub fn dkek_status(reader: String, domain: u8) -> Result<DkekStatus, DeviceError> {
+pub fn dkek_status(reader: String, domain: u8, pin: Option<String>) -> Result<DkekStatus, DeviceError> {
     if domain >= 16 {
         return Err(DeviceError::new(
             "BadDomain",
@@ -957,6 +972,9 @@ pub fn dkek_status(reader: String, domain: u8) -> Result<DkekStatus, DeviceError
     }
     with_card(&reader, |card| {
         select_hsm(card)?;
+        if let Some(ref p) = pin {
+            verify_pin(card, p)?;
+        }
         let rsp = transmit_on_card(card, &[0x00, 0x52, 0x00, domain, 0x00])?;
         if rsp.sw_hex == "6A86" {
             return Err(DeviceError::new(
@@ -973,7 +991,7 @@ pub fn dkek_status(reader: String, domain: u8) -> Result<DkekStatus, DeviceError
             ));
         }
         map_key_domain_sw(&rsp, "DKEK status")?;
-        parse_dkek_status(domain, &rsp.data_hex)
+        Ok(normalize_read_dkek_status(parse_dkek_status(domain, &rsp.data_hex)?))
     })
 }
 
@@ -990,53 +1008,73 @@ pub struct KeyDomainInfo {
     pub has_xkek: bool,
 }
 
+fn enumerate_key_domains(card: &pcsc::Card) -> Result<Vec<KeyDomainInfo>, DeviceError> {
+    let mut out = Vec::with_capacity(16);
+    for domain in 0u8..16 {
+        let rsp = transmit_on_card(card, &[0x00, 0x52, 0x00, domain, 0x00])?;
+        match rsp.sw_hex.as_str() {
+            "9000" => {
+                let st = normalize_read_dkek_status(parse_dkek_status(domain, &rsp.data_hex)?);
+                out.push(KeyDomainInfo {
+                    domain,
+                    state: if st.total == 0 { "unconfigured" } else { "configured" }.to_string(),
+                    total: st.total,
+                    remaining: st.remaining,
+                    kcv_hex: st.kcv_hex,
+                    has_xkek: st.has_xkek,
+                });
+            }
+            "6A88" => out.push(KeyDomainInfo {
+                domain,
+                state: "unconfigured".to_string(),
+                total: 0,
+                remaining: 0,
+                kcv_hex: String::new(),
+                has_xkek: false,
+            }),
+            "6A86" => out.push(KeyDomainInfo {
+                domain,
+                state: "absent".to_string(),
+                total: 0,
+                remaining: 0,
+                kcv_hex: String::new(),
+                has_xkek: false,
+            }),
+            other => {
+                return Err(DeviceError::new(
+                    "DkekParse",
+                    format!("Key-domain status for domain {domain} failed with SW={other}"),
+                    "Retry; if persistent, capture the trace for a bug report.",
+                ))
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Enumerate key-domain slots 0-15 in ONE card connection (read-only).
 /// Lets the UI offer only slots that exist on the device and show their state.
 #[tauri::command]
 pub fn list_key_domains(reader: String) -> Result<Vec<KeyDomainInfo>, DeviceError> {
     with_card(&reader, |card| {
         select_hsm(card)?;
-        let mut out = Vec::with_capacity(16);
-        for domain in 0u8..16 {
-            let rsp = transmit_on_card(card, &[0x00, 0x52, 0x00, domain, 0x00])?;
-            match rsp.sw_hex.as_str() {
-                "9000" => {
-                    let st = parse_dkek_status(domain, &rsp.data_hex)?;
-                    out.push(KeyDomainInfo {
-                        domain,
-                        state: "configured".to_string(),
-                        total: st.total,
-                        remaining: st.remaining,
-                        kcv_hex: st.kcv_hex,
-                        has_xkek: st.has_xkek,
-                    });
-                }
-                "6A88" => out.push(KeyDomainInfo {
-                    domain,
-                    state: "unconfigured".to_string(),
-                    total: 0,
-                    remaining: 0,
-                    kcv_hex: String::new(),
-                    has_xkek: false,
-                }),
-                "6A86" => out.push(KeyDomainInfo {
-                    domain,
-                    state: "absent".to_string(),
-                    total: 0,
-                    remaining: 0,
-                    kcv_hex: String::new(),
-                    has_xkek: false,
-                }),
-                other => {
-                    return Err(DeviceError::new(
-                        "DkekParse",
-                        format!("Key-domain status for domain {domain} failed with SW={other}"),
-                        "Retry; if persistent, capture the trace for a bug report.",
-                    ))
-                }
-            }
+        enumerate_key_domains(card)
+    })
+}
+
+/// Like `list_key_domains` but verifies the User-PIN (when given) on the same
+/// connection so complete domains report their real KCV instead of zeros.
+#[tauri::command]
+pub fn list_key_domains_auth(
+    reader: String,
+    pin: Option<String>,
+) -> Result<Vec<KeyDomainInfo>, DeviceError> {
+    with_card(&reader, |card| {
+        select_hsm(card)?;
+        if let Some(ref p) = pin {
+            verify_pin(card, p)?;
         }
-        Ok(out)
+        enumerate_key_domains(card)
     })
 }
 
@@ -1059,7 +1097,7 @@ fn validate_key_domain_request(reader: &str, key_domain: Option<u8>) -> Result<O
         return Ok(None);
     };
     validate_dkek_domain(domain)?;
-    match dkek_status(reader.to_string(), domain) {
+    match dkek_status(reader.to_string(), domain, None) {
         Ok(_) => Ok(Some(domain)),
         Err(e) if e.code == "NoDkekDomain" => Ok(Some(domain)),
         Err(e) if e.code == "NoDkekSlot" => Err(DeviceError::new(
@@ -1226,7 +1264,7 @@ pub fn dkek_setup_domain(
 pub fn dkek_clear_domain(reader: String, domain: u8, pin: Option<String>) -> Result<DkekStatus, DeviceError> {
     validate_dkek_domain(domain)?;
     // Pre-check: slot must exist and have a configured DKEK share count.
-    let st = dkek_status(reader.clone(), domain)?;
+    let st = dkek_status(reader.clone(), domain, None)?;
     if st.total == 0 {
         return Err(DeviceError::new(
             "NoDkekDomain",
@@ -1260,7 +1298,7 @@ pub fn dkek_clear_domain(reader: String, domain: u8, pin: Option<String>) -> Res
 pub fn dkek_delete_domain(reader: String, domain: u8, pin: Option<String>) -> Result<String, DeviceError> {
     validate_dkek_domain(domain)?;
     // Pre-check slot exists (unconfigured slot has nothing to delete).
-    match dkek_status(reader.clone(), domain) {
+    match dkek_status(reader.clone(), domain, None) {
         Ok(_) => {}
         Err(e) => return Err(e),
     }
@@ -1378,6 +1416,123 @@ pub fn wrap_key(reader: String, id: u8, pin: Option<String>) -> Result<String, D
             ));
         }
         Ok(hex::encode(&blob).to_uppercase())
+    })
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct OpenscExportResult {
+    /// Complete OpenSC `sc-hsm-tool --wrap-key` DER file bytes.
+    pub file_bytes: Vec<u8>,
+    pub label: Option<String>,
+    pub prkd_included: bool,
+    pub cert_included: bool,
+}
+
+/// Export a single key as an OpenSC-compatible wrapped-key `.bin`
+/// (`SEQUENCE { OCTET STRING wrapped_blob, [PRKD], [cert] }`).
+/// Needs the same permissions as `wrap_key` (WRAP purpose + complete DKEK
+/// domain; AES additionally needs a button press).
+#[tauri::command]
+pub fn wrap_key_opensc(
+    reader: String,
+    id: u8,
+    pin: Option<String>,
+) -> Result<OpenscExportResult, DeviceError> {
+    if id == 0 {
+        return Err(DeviceError::new(
+            "RefusedWrap",
+            "The device key (ID 0) is not backed up".to_string(),
+            "It is recreated at initialization.",
+        ));
+    }
+    with_card(&reader, |card| {
+        select_hsm(card)?;
+        if let Some(ref p) = pin {
+            verify_pin(card, p)?;
+        }
+        let rsp = transmit_on_card(card, &[0x00, 0x72, id, 0x92, 0x00])?;
+        map_wrap_sw(&rsp, &format!("Wrap of key {id}"))?;
+        let blob = hex::decode(&rsp.data_hex).unwrap_or_default();
+        if blob.is_empty() {
+            return Err(DeviceError::new(
+                "WrapFailed",
+                format!("Wrap of key {id} returned no data"),
+                "Retry; if persistent, capture the trace for a bug report.",
+            ));
+        }
+        let prkd = read_file_full(card, 0xC4, id)?;
+        let cert = if prkd.is_some() {
+            read_file_full(card, 0xCE, id)?
+        } else {
+            None
+        };
+        let label = prkd.as_deref().and_then(parse_label).filter(|l| validate_label(l).is_ok());
+        let file_bytes = crate::opensc_wrap::encode_opensc_wrapped(
+            &blob,
+            prkd.as_deref(),
+            cert.as_deref(),
+        )
+        .map_err(|msg| {
+            DeviceError::new(
+                "WrapFailed",
+                format!("Could not encode OpenSC wrapped-key file: {msg}"),
+                "Check the key is complete and has a PRKD description record.",
+            )
+        })?;
+        Ok(OpenscExportResult {
+            file_bytes,
+            label,
+            prkd_included: prkd.is_some(),
+            cert_included: cert.is_some(),
+        })
+    })
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct OpenscWrappedInfo {
+    /// Raw wrapped key blob (hex) for `unwrap_key`.
+    pub key_blob_hex: String,
+    /// Label found in the embedded PRKD, when parseable.
+    pub label: Option<String>,
+    pub has_cert: bool,
+    /// "x509", "cvc" or "unknown" when a certificate is embedded.
+    pub cert_kind: Option<String>,
+    /// DER bytes for an embedded X.509 certificate (for `import_cert`).
+    pub x509_cert_der: Option<Vec<u8>>,
+}
+
+/// Parse and validate an OpenSC wrapped-key `.bin` without touching a card.
+/// Returns the raw key blob and optional label/certificate details for the
+/// preview/restore UI. Invalid files are rejected before any unwrap.
+#[tauri::command]
+pub fn parse_opensc_wrapped_key(file_bytes: Vec<u8>) -> Result<OpenscWrappedInfo, DeviceError> {
+    let decoded = crate::opensc_wrap::decode_opensc_wrapped(&file_bytes).map_err(|msg| {
+        DeviceError::new(
+            "BadOpenScFile",
+            format!("Not a valid OpenSC wrapped-key file: {msg}"),
+            "Pick a .bin created by sc-hsm-tool --wrap-key or this app.",
+        )
+    })?;
+    let label = decoded
+        .prkd
+        .as_deref()
+        .and_then(parse_label)
+        .filter(|l| validate_label(l).is_ok());
+    let (cert_kind, x509_cert_der) = match decoded.cert.as_deref() {
+        Some(cert) => match extract_der_cert(cert) {
+            Ok(der) => (Some("x509".to_string()), Some(der)),
+            Err(_) if parse_cvc_pubkey(cert).is_some() => (Some("cvc".to_string()), None),
+            Err(_) => (Some("unknown".to_string()), None),
+        },
+        None => (None, None),
+    };
+    let has_cert = decoded.cert.is_some();
+    Ok(OpenscWrappedInfo {
+        key_blob_hex: hex::encode(&decoded.key_blob).to_uppercase(),
+        label,
+        has_cert,
+        cert_kind,
+        x509_cert_der,
     })
 }
 
@@ -5195,6 +5350,14 @@ mod tests {
         assert!(!s.has_xkek);
         let x = parse_dkek_status(1, "01000000000000000000DEADBEEF").expect("xkek parses");
         assert!(x.has_xkek);
+        // Unconfigured slot with leftover XKEK: firmware reports total 0xFF;
+        // read-only normalization turns it into no-DKEK, not 255 shares.
+        let weird = normalize_read_dkek_status(
+            parse_dkek_status(2, "FF000000000000000000DEADBEEF").expect("weird parses"),
+        );
+        assert_eq!((weird.domain, weird.total, weird.remaining), (2, 0, 0));
+        assert_eq!(weird.kcv_hex, "");
+        assert!(weird.has_xkek);
         assert_eq!(x.total, 1);
         assert_eq!(x.remaining, 0);
         assert!(parse_dkek_status(0, "0102").is_err());
@@ -5301,6 +5464,21 @@ mod tests {
         assert!(pem.ends_with("-----END CERTIFICATE-----\n"));
         let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
         assert_eq!(base64_decode(&body), Some(raw.to_vec()));
+    }
+
+    #[test]
+    fn opensc_wrapped_parse_extracts_label_and_rejects_garbage() {
+        let prkd = der_tlv(0x30, &der_tlv(0x30, &der_tlv(0x0C, b"opensc-label")));
+        let blob = vec![0x5A; 64];
+        let file = crate::opensc_wrap::encode_opensc_wrapped(&blob, Some(&prkd), None).unwrap();
+        let info = parse_opensc_wrapped_key(file).expect("valid OpenSC wrapped key parses");
+        assert_eq!(info.key_blob_hex, hex::encode(&blob).to_uppercase());
+        assert_eq!(info.label.as_deref(), Some("opensc-label"));
+        assert!(!info.has_cert);
+        assert!(info.cert_kind.is_none());
+        assert!(info.x509_cert_der.is_none());
+        let err = parse_opensc_wrapped_key(vec![0x30, 0x00]).expect_err("empty sequence rejected");
+        assert_eq!(err.code, "BadOpenScFile");
     }
 }
 

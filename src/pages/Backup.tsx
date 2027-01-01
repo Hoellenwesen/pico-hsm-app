@@ -7,9 +7,9 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../co
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { InfoRow } from "../components/InfoRow";
 import { NA } from "../components/ui/NA";
-import { tauriApi, type DeviceError, type DkekStatus, type KeyEntry } from "../lib/tauri";
+import { tauriApi, type DeviceError, type DkekStatus, type KeyDomainInfo, type KeyEntry, type OpenscWrappedInfo } from "../lib/tauri";
 import { isBundle, looksLikePbeHex, normalizeShare, type BackupBundle, type BundleKey } from "../lib/backup";
-import { loadGenRecord } from "../lib/genRecords";
+import { deleteGenRecord, loadGenRecord, saveGenRecord } from "../lib/genRecords";
 import { useLang } from "../lib/i18n/LangContext";
 import type { DeviceState } from "../hooks/useDevice";
 
@@ -17,6 +17,21 @@ function hexShare(): string {
   const bytes = new Uint8Array(32);
   crypto.getRandomValues(bytes);
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+}
+
+function keyIdHex(id: number): string {
+  return id.toString(16).toUpperCase().padStart(2, "0");
+}
+
+function labelFid(id: number): string {
+  return `C4${keyIdHex(id)}`;
+}
+
+function firstFreeId(occupied: Set<number>): number {
+  for (let id = 1; id <= 255; id++) {
+    if (!occupied.has(id)) return id;
+  }
+  return 1;
 }
 
 export function Backup({ device }: { device: DeviceState }) {
@@ -40,6 +55,7 @@ export function Backup({ device }: { device: DeviceState }) {
   const [setupCount, setSetupCount] = useState(3);
   const [settingUp, setSettingUp] = useState(false);
   const reader = device.live.reader;
+  const unlocked = device.unlocked;
   // Stable method ref: `device` is a fresh object every render — depending on
   // it would reload in a loop (flickering refresh + APDU spam).
   const deviceRef = useRef(device);
@@ -65,7 +81,7 @@ export function Backup({ device }: { device: DeviceState }) {
     } finally {
       setBusy(false);
     }
-  }, [reader, domain, terr]);
+  }, [reader, domain, terr, unlocked]);
 
   useEffect(() => {
     void load();
@@ -309,9 +325,28 @@ export function Backup({ device }: { device: DeviceState }) {
                 )}
               </InfoRow>
               <InfoRow icon={KeyRound} label={t("bk.kcv")}>
-                <span className="font-mono text-xs" title={t("bk.kcvTitle")}>
-                  {status.kcv_hex}
-                </span>
+                {!complete ? (
+                  <span className="text-xs text-muted-foreground">{t("bk.kcvIncomplete")}</span>
+                ) : status.kcv_hex === "0000000000000000" ? (
+                  !device.unlocked ? (
+                    <span className="flex items-center gap-2 text-xs text-muted-foreground">
+                      {t("bk.kcvLoginRequired")}
+                      <button
+                        type="button"
+                        onClick={() => device.requestPin()}
+                        className="text-primary underline-offset-2 hover:underline"
+                      >
+                        {t("bk.kcvUnlock")}
+                      </button>
+                    </span>
+                  ) : (
+                    <span className="text-xs text-muted-foreground">{t("bk.kcvUnavailable")}</span>
+                  )
+                ) : (
+                  <span className="font-mono text-xs" title={t("bk.kcvTitle")}>
+                    {status.kcv_hex}
+                  </span>
+                )}
               </InfoRow>
               <p className="pt-1 text-xs text-muted-foreground">
                 {t("bk.kcvExplain")}
@@ -494,16 +529,35 @@ export function Backup({ device }: { device: DeviceState }) {
         </CardContent>
       </Card>
 
-      <WrapCard device={device} domain={domain} kcv={status?.total ? status.kcv_hex : null} />
-      <RestoreCard device={device} />
+      <WrapCard
+        device={device}
+        domain={domain}
+        dkekComplete={complete}
+        kcv={complete && status && status.kcv_hex !== "0000000000000000" ? status.kcv_hex : null}
+      />
+      <RestoreCard
+        device={device}
+        dkekKey={`${status?.domain ?? "x"}:${status?.total ?? 0}:${status?.remaining ?? 0}:${status?.kcv_hex ?? ""}`}
+      />
     </div>
   );
 }
 
-function WrapCard({ device, domain, kcv }: { device: DeviceState; domain: number; kcv: string | null }) {
+function WrapCard({
+  device,
+  domain,
+  kcv,
+  dkekComplete,
+}: {
+  device: DeviceState;
+  domain: number;
+  kcv: string | null;
+  dkekComplete: boolean;
+}) {
   const { t, terr } = useLang();
   const [keys, setKeys] = useState<KeyEntry[] | null>(null);
   const [busy, setBusy] = useState(false);
+  const [binBusy, setBinBusy] = useState<number | null>(null);
   const [results, setResults] = useState<{ id: number; ok: boolean; text: string }[]>([]);
   const reader = device.live.reader;
   const serial = device.device.serial;
@@ -528,7 +582,7 @@ function WrapCard({ device, domain, kcv }: { device: DeviceState; domain: number
 
   async function runBackup() {
     if (!reader || wrappable.length === 0) return;
-    if (!kcv) {
+    if (!dkekComplete) {
       toast.error(t("bk.noDkekToast"), { description: t("bk.noDkekToastHint") });
       return;
     }
@@ -541,7 +595,9 @@ function WrapCard({ device, domain, kcv }: { device: DeviceState; domain: number
         const rec = loadGenRecord(serial, k.id);
         bundleKeys.push({
           id: k.id,
-          label: k.label ?? rec?.label ?? null,
+          // Device PRKD label is authoritative; do not fall back to a
+          // possibly stale local generation record.
+          label: k.label ?? null,
           kind: rec?.kind ?? "unknown",
           detail: rec?.detail ?? "",
           blobHex,
@@ -568,7 +624,7 @@ function WrapCard({ device, domain, kcv }: { device: DeviceState; domain: number
         format: 1,
         created: new Date().toISOString(),
         boardSerial: serial,
-        dkekKcv: kcv,
+        dkekKcv: kcv ?? "0000000000000000",
         domain,
         keys: bundleKeys,
       };
@@ -586,6 +642,39 @@ function WrapCard({ device, domain, kcv }: { device: DeviceState; domain: number
     await loadKeys();
   }
 
+  async function exportOpensc(k: KeyEntry) {
+    if (binBusy !== null) return;
+    setBinBusy(k.id);
+    try {
+      const res = await device.wrapKeyOpensc(k.id);
+      const bytes = new Uint8Array(res.file_bytes);
+      const blob = new Blob([bytes], { type: "application/octet-stream" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      const base = (res.label ?? k.label ?? `key-${k.id}`).replace(/[^\w.-]+/g, "_");
+      const name = `${base}-${k.id}.bin`;
+      a.download = name;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast.success(t("bk.openscExported"), {
+        description: t("bk.openscExportedHint", { name }),
+      });
+    } catch (e) {
+      const err = e as DeviceError;
+      if (err?.auth_required) {
+        toast.info(t("common.loginRequired"), { description: t("common.loginAgain") });
+      } else {
+        const text = terr(err);
+        toast.error(t("bk.openscExportFailed"), {
+          description: text.hint ? `${text.message}. ${text.hint}` : text.message,
+        });
+      }
+    } finally {
+      setBinBusy(null);
+    }
+  }
+
   return (
     <Card>
       <CardHeader>
@@ -594,10 +683,16 @@ function WrapCard({ device, domain, kcv }: { device: DeviceState; domain: number
         </CardTitle>
         <CardDescription>
           {t("bk.wrapSub")}{" "}
-          {kcv ? (
-            <>
-              {t("bk.wrapKcv", { kcv })} <span className="font-mono">{kcv}</span>
-            </>
+          {dkekComplete ? (
+            kcv ? (
+              <>
+                {t("bk.wrapKcv", { kcv })} <span className="font-mono">{kcv}</span>
+              </>
+            ) : (
+              <span className="text-amber-500">
+                {device.unlocked ? t("bk.wrapKcvUnavailable") : t("bk.wrapKcvLogin")}
+              </span>
+            )
           ) : (
             t("bk.wrapSubNoDkek")
           )}{" "}
@@ -636,6 +731,31 @@ function WrapCard({ device, domain, kcv }: { device: DeviceState; domain: number
                 {results.filter((r) => !r.ok).map((r) => `ID ${r.id}: ${r.text}`).join(" · ")}
               </p>
             )}
+            {wrappable.length > 0 && (
+              <div className="space-y-2 rounded-lg border border-border p-3">
+                <p className="text-sm font-medium">{t("bk.openscExportTitle")}</p>
+                <p className="text-xs text-muted-foreground">{t("bk.openscExportHint")}</p>
+                <ul className="space-y-1">
+                  {wrappable.map((k) => (
+                    <li key={k.id} className="flex items-center justify-between gap-3 text-sm">
+                      <span className="font-mono">
+                        ID {k.id}{" "}
+                        <span className="font-sans text-muted-foreground">{k.label ?? ""}</span>
+                      </span>
+                      <Button
+                        variant="outline"
+                        className="h-7 px-2 text-xs"
+                        disabled={!device.online || busy || binBusy !== null}
+                        onClick={() => void exportOpensc(k)}
+                      >
+                        <Download size={13} />{" "}
+                        {binBusy === k.id ? t("bk.openscExporting") : t("bk.openscExportBtn")}
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </>
         )}
       </CardContent>
@@ -643,31 +763,115 @@ function WrapCard({ device, domain, kcv }: { device: DeviceState; domain: number
   );
 }
 
-function RestoreCard({ device }: { device: DeviceState }) {
+interface RestoreResult {
+  id: number;
+  ok: boolean;
+  text: string;
+  note?: string | null;
+}
+
+function RestoreCard({ device, dkekKey }: { device: DeviceState; dkekKey: string }) {
   const { t, terr } = useLang();
   const [bundle, setBundle] = useState<BackupBundle | null>(null);
+  const [opensc, setOpensc] = useState<{ info: OpenscWrappedInfo; fileName: string } | null>(null);
+  const [restoreId, setRestoreId] = useState(1);
+  const [occupied, setOccupied] = useState<number[]>([]);
+  const [domains, setDomains] = useState<KeyDomainInfo[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
-  const [results, setResults] = useState<{ id: number; ok: boolean; text: string }[]>([]);
+  const [confirmingOpensc, setConfirmingOpensc] = useState(false);
+  const [results, setResults] = useState<RestoreResult[]>([]);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const reader = device.live.reader;
+  const serial = device.device.serial;
+  const unlocked = device.unlocked;
+  const deviceRef = useRef(device);
+  deviceRef.current = device;
+
+  const loadDomains = useCallback(async () => {
+    if (!reader) {
+      setDomains(null);
+      return;
+    }
+    try {
+      setDomains(await deviceRef.current.listKeyDomainsAuth());
+    } catch {
+      try {
+        setDomains(await tauriApi.listKeyDomains(reader));
+      } catch {
+        setDomains(null);
+      }
+    }
+  }, [reader]);
+
+  useEffect(() => {
+    void loadDomains();
+  }, [loadDomains, unlocked, dkekKey]);
+
+  function errText(e: unknown): string {
+    const text = terr(e as DeviceError);
+    return text.hint ? `${text.message}. ${text.hint}` : text.message;
+  }
+
+  async function applyRestoredLabel(id: number, label: string | null | undefined): Promise<string | null> {
+    const value = label?.trim();
+    if (!value) return null;
+    try {
+      await device.renameLabel(labelFid(id), value);
+      return null;
+    } catch (e) {
+      return `${t("bk.labelApplyFailed")}: ${errText(e)}`;
+    }
+  }
+
+  async function currentOccupied(): Promise<Set<number>> {
+    let current: KeyEntry[] = [];
+    try {
+      current = reader ? await tauriApi.keys(reader) : [];
+    } catch {
+      current = [];
+    }
+    const set = new Set(current.filter((k) => k.fid.startsWith("CC")).map((k) => k.id));
+    setOccupied(Array.from(set));
+    return set;
+  }
 
   async function onFile(file: File | undefined) {
     if (!file) return;
-    // Cap before reading: a backup bundle is kilobytes; anything bigger is
-    // not ours (protects against accidental multi-GB picks).
+    // Cap before reading: safety against accidental multi-GB picks.
     if (file.size > 5 * 1024 * 1024) {
       toast.error(t("bk.fileTooLarge"), { description: t("bk.fileTooLargeHint") });
       return;
     }
     try {
-      const parsed: unknown = JSON.parse(await file.text());
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let i = 0;
+      if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) i = 3;
+      while (i < bytes.length && (bytes[i] === 0x20 || bytes[i] === 0x09 || bytes[i] === 0x0a || bytes[i] === 0x0d)) i++;
+      const looksJson = i < bytes.length && bytes[i] === 0x7b; // '{'
+      if (!looksJson) {
+        try {
+          const info = await tauriApi.parseOpenscWrappedKey(Array.from(bytes));
+          setBundle(null);
+          setOpensc({ info, fileName: file.name });
+          setResults([]);
+          const occ = await currentOccupied();
+          setRestoreId(firstFreeId(occ));
+          void loadDomains();
+        } catch (e) {
+          toast.error(t("bk.openscInvalid"), { description: errText(e) });
+        }
+        return;
+      }
+      const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
       if (!isBundle(parsed)) {
         toast.error(t("bk.invalidBackup"), { description: t("bk.invalidBackupHint") });
         return;
       }
+      setOpensc(null);
       setBundle(parsed);
       setResults([]);
+      void loadDomains();
     } catch {
       toast.error(t("bk.invalidBackup"), { description: t("bk.invalidJson") });
     }
@@ -676,24 +880,41 @@ function RestoreCard({ device }: { device: DeviceState }) {
   async function runRestore() {
     if (!bundle || !reader) return;
     setConfirming(false);
-    setBusy(true);
-    const out: { id: number; ok: boolean; text: string }[] = [];
-    let current: KeyEntry[] = [];
-    try {
-      current = await tauriApi.keys(reader);
-    } catch {
-      current = [];
+    if (!hasCompleteDkek) {
+      toast.error(t("bk.noDkekToast"), { description: t("bk.restoreNoDkek") });
+      return;
     }
-    const occupied = new Set(current.filter((k) => k.fid.startsWith("CC")).map((k) => k.id));
+    setBusy(true);
+    const out: RestoreResult[] = [];
+    const occupiedSet = await currentOccupied();
     for (const k of bundle.keys) {
-      if (occupied.has(k.id)) {
+      if (occupiedSet.has(k.id)) {
         out.push({ id: k.id, ok: false, text: t("bk.occupiedSkip") });
         continue;
       }
       try {
         const msg = await device.unwrapKey(k.id, k.blobHex);
-        out.push({ id: k.id, ok: true, text: msg });
-        occupied.add(k.id);
+        occupiedSet.add(k.id);
+        const label = k.label?.trim() ?? null;
+        const labelErr = await applyRestoredLabel(k.id, label);
+        if (serial) {
+          const kind = k.kind === "aes" || k.kind === "rsa" || k.kind === "ec" ? k.kind : null;
+          if (kind && k.detail) {
+            saveGenRecord(serial, k.id, {
+              kind,
+              detail: k.detail,
+              label,
+              counter: null,
+              algorithms: null,
+              purpose: null,
+              keyDomain: k.keyDomain ?? null,
+              spkiHex: null,
+            });
+          } else {
+            deleteGenRecord(serial, k.id);
+          }
+        }
+        out.push({ id: k.id, ok: true, text: msg, note: labelErr });
       } catch (e) {
         const err = e as DeviceError;
         if (err?.auth_required) {
@@ -701,14 +922,96 @@ function RestoreCard({ device }: { device: DeviceState }) {
           out.push({ id: k.id, ok: false, text: t("bk.restoreStopped") });
           break;
         }
-        const text = terr(err);
-        out.push({ id: k.id, ok: false, text: text.hint ? `${text.message}. ${text.hint}` : text.message });
+        out.push({ id: k.id, ok: false, text: errText(err) });
       }
       setResults(out.map((r) => ({ ...r })));
     }
     setResults(out);
     setBusy(false);
   }
+
+  async function runOpenscRestore() {
+    if (!opensc || !reader) return;
+    setConfirmingOpensc(false);
+    if (!hasCompleteDkek) {
+      toast.error(t("bk.noDkekToast"), { description: t("bk.restoreNoDkek") });
+      return;
+    }
+    const id = restoreId;
+    if (!Number.isInteger(id) || id < 1 || id > 255) {
+      toast.error(t("bk.openscIdBad"));
+      return;
+    }
+    setBusy(true);
+    const out: RestoreResult[] = [];
+    const occupiedSet = await currentOccupied();
+    if (occupiedSet.has(id)) {
+      out.push({ id, ok: false, text: t("bk.occupiedSkip") });
+      setResults(out);
+      setBusy(false);
+      return;
+    }
+    try {
+      const msg = await device.unwrapKey(id, opensc.info.key_blob_hex);
+      let note = await applyRestoredLabel(id, opensc.info.label);
+      if (opensc.info.x509_cert_der) {
+        try {
+          await device.importCert(id, opensc.info.x509_cert_der);
+        } catch (e) {
+          const m = `${t("bk.certApplyFailed")}: ${errText(e)}`;
+          note = note ? `${note}; ${m}` : m;
+        }
+      } else if (opensc.info.cert_kind === "cvc") {
+        note = t("bk.openscCvcNote");
+      }
+      // No app generation metadata exists in an OpenSC file; remove any old
+      // record for this ID so stale label/type data cannot resurface.
+      deleteGenRecord(serial, id);
+      out.push({ id, ok: true, text: msg, note });
+      toast.success(t("bk.openscRestored"), { description: `ID ${id}` });
+      await currentOccupied();
+    } catch (e) {
+      const err = e as DeviceError;
+      if (err?.auth_required) {
+        toast.info(t("common.loginRequired"), { description: t("common.loginAgain") });
+        out.push({ id, ok: false, text: t("bk.restoreStopped") });
+      } else {
+        out.push({ id, ok: false, text: errText(err) });
+      }
+    }
+    setResults(out);
+    setBusy(false);
+  }
+
+  const readyDomains = (domains ?? []).filter(
+    (d) => d.state === "configured" && d.total >= 1 && d.total <= 8 && d.remaining === 0,
+  );
+  const hasCompleteDkek = readyDomains.length > 0;
+  const readyKcvs = readyDomains
+    .map((d) => d.kcv_hex.toUpperCase())
+    .filter((k) => k !== "" && k !== "0000000000000000");
+  const bundleKcv = (bundle?.dkekKcv ?? "").toUpperCase();
+  const bundleKcvMismatch =
+    !!bundle &&
+    readyKcvs.length > 0 &&
+    bundleKcv !== "" &&
+    bundleKcv !== "0000000000000000" &&
+    !readyKcvs.includes(bundleKcv);
+  const domainSummary = readyDomains
+    .map((d) =>
+      d.kcv_hex !== "" && d.kcv_hex !== "0000000000000000"
+        ? `Domain ${d.domain} (${d.total}/${d.total}) · ${d.kcv_hex}`
+        : `Domain ${d.domain} (${d.total}/${d.total}, ${t("bk.kcvLoginShort")})`,
+    )
+    .join(", ");
+  const openscIdValid =
+    Number.isInteger(restoreId) && restoreId >= 1 && restoreId <= 255 && !occupied.includes(restoreId);
+  const certSummary =
+    opensc?.info.cert_kind === "x509"
+      ? t("bk.openscCertX509")
+      : opensc?.info.cert_kind === "cvc"
+        ? t("bk.openscCertCvc")
+        : t("bk.openscCertUnknown");
 
   return (
     <Card>
@@ -722,7 +1025,7 @@ function RestoreCard({ device }: { device: DeviceState }) {
         <input
           ref={fileRef}
           type="file"
-          accept=".json,application/json"
+          accept=".json,.bin,application/json,application/octet-stream"
           className="hidden"
           onChange={(e) => void onFile(e.target.files?.[0])}
         />
@@ -736,6 +1039,38 @@ function RestoreCard({ device }: { device: DeviceState }) {
         >
           <Upload size={15} /> {t("bk.chooseFile")}
         </Button>
+        {reader && (
+          <div className="rounded-lg border border-border p-2 text-xs">
+            {domains === null ? (
+              <span className="text-muted-foreground">{t("bk.restoreDkekChecking")}</span>
+            ) : hasCompleteDkek ? (
+              <div className="space-y-1">
+                <p className="text-emerald-500">
+                  {t("bk.restoreDkekReady", { domains: domainSummary })}
+                </p>
+                {!device.unlocked && (
+                  <p className="text-amber-500">
+                    {t("bk.restoreDkekLogin")}{" "}
+                    <button
+                      type="button"
+                      onClick={() => device.requestPin()}
+                      className="text-primary underline-offset-2 hover:underline"
+                    >
+                      {t("bk.kcvUnlock")}
+                    </button>
+                  </p>
+                )}
+                {bundleKcvMismatch && (
+                  <p className="text-amber-500">
+                    {t("bk.restoreKcvMismatch", { kcv: bundle?.dkekKcv ?? "" })}
+                  </p>
+                )}
+              </div>
+            ) : (
+              <p className="text-red-500">{t("bk.restoreNoDkek")}</p>
+            )}
+          </div>
+        )}
         {bundle && (
           <div className="space-y-2 text-sm">
             <p className="text-muted-foreground">
@@ -767,15 +1102,68 @@ function RestoreCard({ device }: { device: DeviceState }) {
                 );
               })}
             </ul>
-            <Button variant="primary" disabled={!device.online || busy} onClick={() => setConfirming(true)}>
+            <Button
+              variant="primary"
+              disabled={!device.online || busy || !hasCompleteDkek}
+              onClick={() => setConfirming(true)}
+            >
               {busy ? t("bk.restoring") : t("bk.restoreBtn", { count: bundle.keys.length })}
             </Button>
-            {results.some((r) => !r.ok) && (
-              <p className="text-xs text-muted-foreground">
-                {results.filter((r) => !r.ok).map((r) => `ID ${r.id}: ${r.text}`).join(" · ")}
+          </div>
+        )}
+        {opensc && (
+          <div className="space-y-2 text-sm">
+            <p className="font-medium">{t("bk.openscFileMeta", { name: opensc.fileName })}</p>
+            <p className="text-xs text-muted-foreground">
+              {t("bk.openscPreview", {
+                bytes: opensc.info.key_blob_hex.length / 2,
+                label: opensc.info.label ?? t("bk.openscNoLabel"),
+              })}
+            </p>
+            {opensc.info.has_cert && (
+              <Badge variant="outline">{t("bk.openscCertSummary", { kind: certSummary })}</Badge>
+            )}
+            <label className="flex items-center gap-2 text-xs text-muted-foreground">
+              <span>{t("bk.openscTargetId")}</span>
+              <input
+                type="number"
+                min={1}
+                max={255}
+                value={restoreId}
+                disabled={busy}
+                onChange={(e) => setRestoreId(Number(e.target.value))}
+                className="h-8 w-20 rounded-lg border border-border bg-background px-2 text-sm text-foreground outline-none focus:border-primary"
+              />
+            </label>
+            {!openscIdValid && (
+              <p className="text-xs text-red-500">
+                {Number.isInteger(restoreId) && restoreId >= 1 && restoreId <= 255
+                  ? t("bk.openscIdOccupied", { id: restoreId })
+                  : t("bk.openscIdBad")}
               </p>
             )}
+            <p className="text-xs text-amber-500">{t("bk.restoreHint")}</p>
+            <Button
+              variant="primary"
+              disabled={!device.online || busy || !openscIdValid || !hasCompleteDkek}
+              onClick={() => setConfirmingOpensc(true)}
+            >
+              {busy ? t("bk.restoreOpenscBusy") : t("bk.openscRestoreBtn", { id: restoreId })}
+            </Button>
           </div>
+        )}
+        {results.some((r) => r.note) && (
+          <p className="text-xs text-amber-500">
+            {results
+              .filter((r) => r.note)
+              .map((r) => `ID ${r.id}: ${r.note}`)
+              .join(" · ")}
+          </p>
+        )}
+        {results.some((r) => !r.ok) && (
+          <p className="text-xs text-muted-foreground">
+            {results.filter((r) => !r.ok).map((r) => `ID ${r.id}: ${r.text}`).join(" · ")}
+          </p>
         )}
       </CardContent>
 
@@ -789,6 +1177,19 @@ function RestoreCard({ device }: { device: DeviceState }) {
           onConfirm={() => void runRestore()}
           onCancel={() => {
             if (!busy) setConfirming(false);
+          }}
+        />
+      )}
+      {confirmingOpensc && opensc && (
+        <ConfirmDialog
+          title={t("bk.openscRestoreTitle", { id: restoreId })}
+          description={t("bk.openscRestoreDesc")}
+          confirmLabel={t("bk.openscRestoreConfirm")}
+          danger
+          busy={busy}
+          onConfirm={() => void runOpenscRestore()}
+          onCancel={() => {
+            if (!busy) setConfirmingOpensc(false);
           }}
         />
       )}
