@@ -1,6 +1,6 @@
 [package]
 name = "pico-hsm-app"
-version = "0.1.1"
+version = "0.1.2"
 description = "Pico HSM App - Cross-platform manager for Pico HSM hardware"
 authors = ["Sebastian Weyer"]
 edition = "2021"

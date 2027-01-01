@@ -123,7 +123,7 @@ export function Sidebar({
         <div className="min-w-0">
           <p className="truncate text-sm font-bold leading-tight">Pico HSM App</p>
           <p className="flex items-center gap-1 text-xs text-muted-foreground">
-            <CircuitBoard size={12} /> HSM Manager · v0.1.1
+            <CircuitBoard size={12} /> HSM Manager · v0.1.2
           </p>
         </div>
       </div>
